@@ -48,6 +48,12 @@ export const formatRecoveryError = (err, stage = 'send-otp') => {
     if (/validation failed/i.test(rawMsg) || /identifier is required/i.test(rawMsg) || /method is required/i.test(rawMsg)) {
       return 'Please enter a valid account identifier and choose a recovery method.';
     }
+    if (/SPRING_MAIL_HOST|SMTP_HOST|smtp configuration is missing|smtp authentication failed/i.test(rawMsg)) {
+      return 'Unable to send verification code via email right now. Please try phone recovery or contact support.';
+    }
+    if (/SMS_PROVIDER_|sms template id is missing|sms service authentication|sms gateway is unavailable/i.test(rawMsg)) {
+      return 'Unable to send verification code via SMS right now. Please try email recovery or contact support.';
+    }
     if (/user not found|no recovery|invalid recovery method/i.test(rawMsg)) {
       return 'Unable to send verification code. Please check your account details or try another recovery method.';
     }

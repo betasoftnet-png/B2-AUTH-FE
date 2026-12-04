@@ -223,6 +223,29 @@ test('does not retry failed 400 OTP requests and formats non-enumerating errors'
     ),
     'The provided flow ID or template ID is invalid.'
   );
+  const smtpConfigMsg = formatRecoveryError(
+    {
+      response: {
+        status: 400,
+        data: {
+          message: 'SMTP configuration is missing. Please configure an external SMTP host (SPRING_MAIL_HOST) and credentials.',
+        },
+      },
+    },
+    'send-otp'
+  );
+  assert.equal(smtpConfigMsg.includes('SPRING_MAIL_HOST'), false);
+  assert.equal(smtpConfigMsg.includes('SMTP'), false);
+  const smsConfigMsg = formatRecoveryError(
+    {
+      response: {
+        status: 400,
+        data: { message: 'SMS template ID is missing. Please set SMS_PROVIDER_TEMPLATEID.' },
+      },
+    },
+    'send-otp'
+  );
+  assert.equal(smsConfigMsg.includes('SMS_PROVIDER_'), false);
 });
 
 test('password reset clears revoked tokens for the target account', () => {
