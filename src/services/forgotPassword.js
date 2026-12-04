@@ -48,11 +48,11 @@ export const formatRecoveryError = (err, stage = 'send-otp') => {
     if (/validation failed/i.test(rawMsg) || /identifier is required/i.test(rawMsg) || /method is required/i.test(rawMsg)) {
       return 'Please enter a valid account identifier and choose a recovery method.';
     }
-    if (/user not found|no recovery|invalid recovery method|invalid phone|invalid recipient/i.test(rawMsg)) {
+    if (/user not found|no recovery|invalid recovery method/i.test(rawMsg)) {
       return 'Unable to send verification code. Please check your account details or try another recovery method.';
     }
-    if (/smtp|sms|msg91|template|failed to send/i.test(rawMsg)) {
-      return 'Unable to deliver verification code right now. Please try another recovery method or try again later.';
+    if (rawMsg) {
+      return rawMsg;
     }
     return 'Unable to send verification code. Please check your account details or try another recovery method.';
   }

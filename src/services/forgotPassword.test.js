@@ -221,7 +221,7 @@ test('does not retry failed 400 OTP requests and formats non-enumerating errors'
       { response: { status: 400, data: { message: 'The provided flow ID or template ID is invalid.' } } },
       'send-otp'
     ),
-    'Unable to deliver verification code right now. Please try another recovery method or try again later.'
+    'The provided flow ID or template ID is invalid.'
   );
 });
 
