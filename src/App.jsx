@@ -73,6 +73,15 @@ import {
   saveOAuthParamsToSession,
   upsertAccountInStorage,
 } from './services/authSession';
+import {
+  fetchForgotPasswordOptions,
+  formatRecoveryError,
+  normalizeRecoveryIdentifier,
+  normalizeRecoveryMethod,
+  resetForgotPassword,
+  sendForgotPasswordOtp,
+  verifyForgotPasswordOtp,
+} from './services/forgotPassword';
 
 const AuthenticatorCode = ({ secret }) => {
   const [code, setCode] = useState('000000');
@@ -252,6 +261,10 @@ function App() {
   const signupSubmitRef = useRef(false);
   const loginInFlightRef = useRef(false);
   const selectAccountInFlightRef = useRef(false);
+  const forgotOptionsInFlightRef = useRef(false);
+  const forgotSendOtpInFlightRef = useRef(false);
+  const forgotVerifyOtpInFlightRef = useRef(false);
+  const forgotResetInFlightRef = useRef(false);
   const viewRef = useRef(view);
   useEffect(() => {
     viewRef.current = view;
@@ -1208,24 +1221,31 @@ function App() {
     setShowChangePasswordModal(false);
     const email = profileData?.email || formData.identifier;
     setFormData(prev => ({ ...prev, identifier: email }));
-    navigate('/');
+    navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`);
     handleForgotPasswordClickWithEmail(email);
   };
 
   const handleForgotPasswordClickWithEmail = async (email) => {
+    if (forgotOptionsInFlightRef.current) return;
+    forgotOptionsInFlightRef.current = true;
     setLoading(true);
     setError('');
-    const normalizedEmail = normalizeIdentifier(email);
     try {
-      const res = await axios.get(`${API_BASE}/auth/forgot-password/options?identifier=${normalizedEmail}`);
-      if (res.data.success) {
-        setRecoveryOptions(res.data.data);
-        setView('forgot-password-options');
-      }
+      const { identifier: normalizedId, options } = await fetchForgotPasswordOptions({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        identifier: email,
+      });
+      setFormData(prev => ({ ...prev, identifier: normalizedId, otp: '' }));
+      setRecoveryOptions(options);
+      setView('forgot-password-options');
     } catch (err) {
-      setError(err.response?.data?.message || 'User not found or no recovery options set');
-      setView('forgot-password-identifier');
+      if (!isCancelledError(err)) {
+        setError(formatRecoveryError(err, 'options'));
+        setView('forgot-password-identifier');
+      }
     } finally {
+      forgotOptionsInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -1525,9 +1545,7 @@ function App() {
   };
 
   const normalizeIdentifier = (id) => {
-    if (!id) return id;
-    if (id.includes('@')) return id;
-    return `${id}@bnxmail.com`;
+    return normalizeRecoveryIdentifier(id);
   };
 
   const validatePassword = (password) => {
@@ -2119,20 +2137,27 @@ function App() {
 
   const handleForgotPasswordClick = async () => {
     setError('');
-    if (formData.identifier) {
+    const normalizedEmail = normalizeIdentifier(formData.identifier);
+    if (normalizedEmail) {
+      if (forgotOptionsInFlightRef.current) return;
+      forgotOptionsInFlightRef.current = true;
       setLoading(true);
-      setError('');
-      const normalizedEmail = normalizeIdentifier(formData.identifier);
       try {
-        const res = await axios.get(`${API_BASE}/auth/forgot-password/options?identifier=${normalizedEmail}`);
-        if (res.data.success) {
-          setRecoveryOptions(res.data.data);
-          setView('forgot-password-options');
-        }
+        const { identifier: resolvedId, options } = await fetchForgotPasswordOptions({
+          axiosInstance: axios,
+          apiBase: API_BASE,
+          identifier: normalizedEmail,
+        });
+        setFormData(prev => ({ ...prev, identifier: resolvedId, otp: '' }));
+        setRecoveryOptions(options);
+        setView('forgot-password-options');
       } catch (err) {
-        setError(err.response?.data?.message || 'User not found or no recovery options set');
-        setView('forgot-password-identifier');
+        if (!isCancelledError(err)) {
+          setError(formatRecoveryError(err, 'options'));
+          setView('forgot-password-identifier');
+        }
       } finally {
+        forgotOptionsInFlightRef.current = false;
         setLoading(false);
       }
     } else {
@@ -2142,55 +2167,98 @@ function App() {
 
   const handleForgotPasswordIdentifierSubmit = async (e) => {
     e.preventDefault();
+    if (forgotOptionsInFlightRef.current) return;
+    forgotOptionsInFlightRef.current = true;
     setLoading(true);
     setError('');
-    const normalizedEmail = normalizeIdentifier(formData.identifier);
     try {
-      const res = await axios.get(`${API_BASE}/auth/forgot-password/options?identifier=${normalizedEmail}`);
-      if (res.data.success) {
-        setRecoveryOptions(res.data.data);
-        setView('forgot-password-options');
-      }
+      const { identifier: resolvedId, options } = await fetchForgotPasswordOptions({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        identifier: formData.identifier,
+      });
+      setFormData(prev => ({ ...prev, identifier: resolvedId, otp: '' }));
+      setRecoveryOptions(options);
+      setView('forgot-password-options');
     } catch (err) {
-      setError(err.response?.data?.message || 'User not found');
+      if (!isCancelledError(err)) {
+        setError(err.isValidationError ? err.message : formatRecoveryError(err, 'options'));
+      }
     } finally {
+      forgotOptionsInFlightRef.current = false;
       setLoading(false);
     }
   };
 
   const handleSendOtp = async (method) => {
+    if (forgotSendOtpInFlightRef.current) return false;
+    const normalizedMethod = normalizeRecoveryMethod(method);
+    const normalizedEmail = normalizeIdentifier(formData.identifier);
+
+    if (!normalizedEmail) {
+      setError('Please enter your email or username.');
+      setView('forgot-password-identifier');
+      return false;
+    }
+
+    if (!normalizedMethod) {
+      setError('Please select a valid recovery method.');
+      return false;
+    }
+
+    forgotSendOtpInFlightRef.current = true;
     setLoading(true);
     setError('');
+    setSelectedRecoveryMethod(normalizedMethod);
+
     try {
-      const normalizedEmail = normalizeIdentifier(formData.identifier);
-      console.log(normalizedEmail, method)
-      await axios.post(`${API_BASE}/auth/forgot-password/send-otp`, {
+      await sendForgotPasswordOtp({
+        axiosInstance: axios,
+        apiBase: API_BASE,
         identifier: normalizedEmail,
-        method: method
+        method: normalizedMethod,
       });
 
+      setFormData(prev => ({ ...prev, identifier: normalizedEmail, otp: '' }));
       setView('forgot-password-otp');
+      return true;
     } catch (err) {
-      setError(err.response?.data?.message || 'Failed to send OTP');
+      if (!isCancelledError(err)) {
+        setError(err.isValidationError ? err.message : formatRecoveryError(err, 'send-otp'));
+      }
+      return false;
     } finally {
+      forgotSendOtpInFlightRef.current = false;
       setLoading(false);
     }
   };
 
   const handleVerifyOtp = async (e) => {
     e.preventDefault();
-    if (!formData.otp || formData.otp.length < 6) {
+    if (forgotVerifyOtpInFlightRef.current) return;
+    const cleanOtp = (formData.otp || '').trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
       setError('Please enter a valid 6-digit code');
       return;
     }
+
+    forgotVerifyOtpInFlightRef.current = true;
     setLoading(true);
-    const normalizedEmail = normalizeIdentifier(formData.identifier);
+    setError('');
     try {
-      const res = await axios.post(`${API_BASE}/auth/forgot-password/verify-otp`, { identifier: normalizedEmail, otp: formData.otp });
-      if (res.data.success) setView('forgot-password-reset');
+      await verifyForgotPasswordOtp({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        identifier: formData.identifier,
+        otp: cleanOtp,
+      });
+      setView('forgot-password-reset');
     } catch (err) {
-      setError(err.response?.data?.message || 'Invalid code');
+      if (!isCancelledError(err)) {
+        setError(err.isValidationError ? err.message : formatRecoveryError(err, 'verify-otp'));
+      }
     } finally {
+      forgotVerifyOtpInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -2248,6 +2316,9 @@ function App() {
 
   const handleResetPassword = async (e) => {
     e.preventDefault();
+    if (forgotResetInFlightRef.current) return;
+
+    setError('');
     const { isValid } = validatePassword(formData.newPassword);
     if (!isValid) {
       setError('New password does not meet security requirements');
@@ -2259,17 +2330,33 @@ function App() {
       setLoading(false);
       return;
     }
+
+    forgotResetInFlightRef.current = true;
     setLoading(true);
-    const normalizedEmail = normalizeIdentifier(formData.identifier);
     try {
-      const res = await axios.post(`${API_BASE}/auth/reset-password`, { identifier: normalizedEmail, otp: formData.otp, newPassword: formData.newPassword });
-      if (res.data.success) {
-        setView('login-password');
-        showAlert('Password reset successfully.');
-      }
+      const result = await resetForgotPassword({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        identifier: formData.identifier,
+        otp: formData.otp,
+        newPassword: formData.newPassword,
+      });
+      setFormData(prev => ({
+        ...prev,
+        identifier: result.identifier,
+        password: '',
+        otp: '',
+        newPassword: '',
+        confirmPassword: '',
+      }));
+      setView('login-password');
+      showAlert('Password reset successfully.');
     } catch (err) {
-      setError(err.response?.data?.message || 'Failed to reset password');
+      if (!isCancelledError(err)) {
+        setError(err.isValidationError ? err.message : formatRecoveryError(err, 'reset-password'));
+      }
     } finally {
+      forgotResetInFlightRef.current = false;
       setLoading(false);
     }
   };

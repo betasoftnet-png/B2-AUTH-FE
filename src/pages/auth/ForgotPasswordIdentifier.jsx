@@ -55,6 +55,11 @@ const ForgotPasswordIdentifier = () => {
   return (
     <>
       <form onSubmit={handleForgotPasswordIdentifierSubmit} className="auth-step">
+              {error && (
+                <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+                  {error}
+                </div>
+              )}
               <div className="input-group">
                 <div className={`login-input-wrapper ${!formData.identifier.includes('@') ? 'has-domain-hint' : ''}`}>
                   <input
@@ -70,7 +75,16 @@ const ForgotPasswordIdentifier = () => {
                 </div>
               </div>
               <div className="auth-actions">
-                <button type="button" className="text-btn" onClick={() => setView('login-email')}>Back</button>
+                <button
+                  type="button"
+                  className="text-btn"
+                  onClick={() => {
+                    if (setError) setError('');
+                    setView('login-email');
+                  }}
+                >
+                  Back
+                </button>
                 <button type="submit" className="primary-btn" disabled={loading}>Next</button>
               </div>
             </form>

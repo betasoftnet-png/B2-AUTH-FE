@@ -3,6 +3,13 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
 import axios from 'axios';
 import {
+  fetchForgotPasswordOptions,
+  formatRecoveryError,
+  resetForgotPassword,
+  sendForgotPasswordOtp,
+  verifyForgotPasswordOtp,
+} from '../../services/forgotPassword';
+import {
   LayoutDashboard, Mail, ShieldCheck, Settings, Activity, LogOut,
   Smartphone, Monitor, Tablet, CheckCircle, AlertCircle, XCircle, Search, Building,
   Minus, FileText, Download, Briefcase, FileSignature, UploadCloud, UserPlus, Info,
@@ -533,60 +540,74 @@ const SecurityTab = () => {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const startLocalForgotFlow = async () => {
+    if (localLoading) return;
     setLocalLoading(true);
     setLocalError('');
     const email = profileData?.email || formData.identifier;
     try {
-      const res = await axios.get(`${API_BASE}/auth/forgot-password/options?identifier=${email}`);
-      if (res.data.success) {
-        setLocalRecoveryOptions(res.data.data);
-        setLocalForgotStep('options');
-      }
+      const { options } = await fetchForgotPasswordOptions({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        identifier: email,
+      });
+      setLocalRecoveryOptions(options);
+      setLocalForgotStep('options');
     } catch (err) {
-      setLocalError(err.response?.data?.message || 'Failed to fetch recovery options');
+      setLocalError(err.isValidationError ? err.message : formatRecoveryError(err, 'options'));
     } finally {
       setLocalLoading(false);
     }
   };
 
   const handleLocalSendOtp = async (method) => {
+    if (localLoading) return;
     setLocalLoading(true);
     setLocalError('');
     const email = profileData?.email || formData.identifier;
     try {
-      await axios.post(`${API_BASE}/auth/forgot-password/send-otp`, {
+      await sendForgotPasswordOtp({
+        axiosInstance: axios,
+        apiBase: API_BASE,
         identifier: email,
-        method: method
+        method,
       });
       setSelectedLocalMethod(method);
+      setLocalOtp('');
       setLocalForgotStep('otp');
     } catch (err) {
-      setLocalError(err.response?.data?.message || 'Failed to send OTP');
+      setLocalError(err.isValidationError ? err.message : formatRecoveryError(err, 'send-otp'));
     } finally {
       setLocalLoading(false);
     }
   };
 
   const handleLocalVerifyOtp = async () => {
+    if (localLoading) return;
     setLocalLoading(true);
     setLocalError('');
     const email = profileData?.email || formData.identifier;
     try {
-      const res = await axios.post(`${API_BASE}/auth/forgot-password/verify-otp`, {
+      await verifyForgotPasswordOtp({
+        axiosInstance: axios,
+        apiBase: API_BASE,
         identifier: email,
-        otp: localOtp
+        otp: localOtp,
       });
-      if (res.data.success) {
-        setLocalForgotStep('reset');
-      }
+      setLocalForgotStep('reset');
     } catch (err) {
-      setLocalError(err.response?.data?.message || 'Invalid OTP');
+      setLocalError(err.isValidationError ? err.message : formatRecoveryError(err, 'verify-otp'));
     } finally {
       setLocalLoading(false);
     }
   };
 
   const handleLocalResetPassword = async () => {
+    if (localLoading) return;
+    const { isValid } = validatePassword(localNewPassword);
+    if (!isValid) {
+      setLocalError('New password does not meet security requirements');
+      return;
+    }
     if (localNewPassword !== localConfirmPassword) {
       setLocalError('Passwords do not match');
       return;
@@ -595,15 +616,17 @@ const SecurityTab = () => {
     setLocalError('');
     const email = profileData?.email || formData.identifier;
     try {
-      await axios.post(`${API_BASE}/auth/reset-password`, {
+      await resetForgotPassword({
+        axiosInstance: axios,
+        apiBase: API_BASE,
         identifier: email,
         otp: localOtp,
-        newPassword: localNewPassword
+        newPassword: localNewPassword,
       });
       showAlert("Password reset successfully");
       closeChangePasswordModal();
     } catch (err) {
-      setLocalError(err.response?.data?.message || 'Failed to reset password');
+      setLocalError(err.isValidationError ? err.message : formatRecoveryError(err, 'reset-password'));
     } finally {
       setLocalLoading(false);
     }

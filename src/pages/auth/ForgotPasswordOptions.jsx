@@ -17,6 +17,7 @@ const ForgotPasswordOptions = () => {
   const [activeMethod, setActiveMethod] = useState(selectedRecoveryMethod || '');
 
   const onSelectMethod = (method) => {
+    if (loading) return;
     setActiveMethod(method);
     if (setSelectedRecoveryMethod) {
       setSelectedRecoveryMethod(method);
@@ -31,12 +32,22 @@ const ForgotPasswordOptions = () => {
         <p className="b2auth-recovery-description">
           Choose how you’d like to verify your identity and recover your account.
         </p>
+        {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
       </div>
 
       {error && (
         <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
           {error}
-        </div>
+          {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
       )}
 
       <div className="recovery-options-group">
@@ -55,13 +66,28 @@ const ForgotPasswordOptions = () => {
           >
             <div className="recovery-icon-box">
               <Smartphone size={20} strokeWidth={2} />
-            </div>
+              {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
             <div className="recovery-info">
               <span className="recovery-label">Phone</span>
               <span className="recovery-value">{recoveryOptions.phoneNumber}</span>
-            </div>
-            <ChevronRight size={18} className="recovery-arrow" />
+              {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
           </div>
+        )}
+      </div>
+            <ChevronRight size={18} className="recovery-arrow" />
+            {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
         )}
 
         {recoveryOptions?.recoveryEmail && (
@@ -79,12 +105,32 @@ const ForgotPasswordOptions = () => {
           >
             <div className="recovery-icon-box">
               <Mail size={20} strokeWidth={2} />
-            </div>
+              {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
             <div className="recovery-info">
               <span className="recovery-label">Email</span>
               <span className="recovery-value">{recoveryOptions.recoveryEmail}</span>
-            </div>
+              {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
             <ChevronRight size={18} className="recovery-arrow" />
+            {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
+      </div>
+        )}
+        {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
           </div>
         )}
       </div>
@@ -100,6 +146,11 @@ const ForgotPasswordOptions = () => {
         >
           Try another way
         </button>
+        {!recoveryOptions?.phoneNumber && !recoveryOptions?.recoveryEmail && (
+          <div className="b2auth-inline-error" role="alert" style={{ marginTop: '0', marginBottom: '16px' }}>
+            No recovery methods are available for this account.
+          </div>
+        )}
       </div>
     </div>
   );

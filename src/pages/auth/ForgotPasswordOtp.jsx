@@ -129,8 +129,11 @@ const ForgotPasswordOtp = () => {
   const handleResend = async () => {
     if (!canResend || loading) return;
     if (setError) setError('');
+    setResendSuccess(false);
     const method = selectedRecoveryMethod || (recoveryOptions?.phoneNumber ? 'PHONE' : 'EMAIL');
-    await handleSendOtp(method);
+    const sent = await handleSendOtp(method);
+    if (!sent) return;
+
     setCountdown(30);
     setCanResend(false);
     setResendSuccess(true);
