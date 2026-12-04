@@ -16,13 +16,16 @@ const ForgotPasswordOptions = () => {
 
   const [activeMethod, setActiveMethod] = useState(selectedRecoveryMethod || '');
 
-  const onSelectMethod = (method) => {
+  const onSelectMethod = async (method) => {
     if (loading) return;
     setActiveMethod(method);
     if (setSelectedRecoveryMethod) {
       setSelectedRecoveryMethod(method);
     }
-    handleSendOtp(method);
+    const ok = await handleSendOtp(method);
+    if (!ok) {
+      setActiveMethod('');
+    }
   };
 
   return (

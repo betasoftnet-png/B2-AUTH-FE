@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import axios from 'axios';
-import { STORAGE_KEYS, createAuthSessionManager } from './authSession.js';
+import { STORAGE_KEYS, clearExpiredAccountInStorage, createAuthSessionManager, upsertAccountInStorage } from './authSession.js';
 import {
   RECOVERY_METHODS,
   fetchForgotPasswordOptions,
@@ -216,4 +216,25 @@ test('does not retry failed 400 OTP requests and formats non-enumerating errors'
     formatRecoveryError({ response: { status: 400, data: { message: 'Invalid OTP' } } }, 'verify-otp'),
     'Invalid or expired verification code. Please try again.'
   );
+  assert.equal(
+    formatRecoveryError(
+      { response: { status: 400, data: { message: 'The provided flow ID or template ID is invalid.' } } },
+      'send-otp'
+    ),
+    'Unable to deliver verification code right now. Please try another recovery method or try again later.'
+  );
+});
+
+test('password reset clears revoked tokens for the target account', () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 10, email: 'alice@bnxmail.com', username: 'alice' };
+  const bob = { userId: 20, email: 'bob@bnxmail.com', username: 'bob' };
+  upsertAccountInStorage(localStorage, { token: 'bob-tok', refreshToken: 'bob-ref', userData: bob, setAsActive: false });
+  upsertAccountInStorage(localStorage, { token: 'alice-tok', refreshToken: 'alice-ref', userData: alice, setAsActive: true });
+
+  const remaining = clearExpiredAccountInStorage(localStorage, { email: 'alice@bnxmail.com' }, { removeAccountEntry: true });
+  assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), null);
+  assert.equal(localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN), null);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].userData.email, 'bob@bnxmail.com');
 });

@@ -67,6 +67,7 @@ import {
   isCancelledError,
   isGenuineAuthFailure,
   isTokenExpiredOrExpiringSoon,
+  isTokenStrictlyExpired,
   isTransientNetworkOrServerError,
   parseOAuthParams,
   readStoredAccounts,
@@ -597,7 +598,7 @@ function App() {
     // 2. Regular Session Restoration
     if (storedToken && storedUserRaw && !refId && !parsedOAuth.clientId) {
       const validateAndRestore = async () => {
-        setView('restoring');
+        const isProtectedRoute = ['/dashboard', '/security', '/settings', '/activity'].includes(window.location.pathname);
         let parsedUser = null;
         try {
           parsedUser = JSON.parse(storedUserRaw);
@@ -611,6 +612,17 @@ function App() {
           return;
         }
 
+        const hasRefreshSession = Boolean(storedRefreshToken && !isTokenStrictlyExpired(storedRefreshToken));
+        if (!hasRefreshSession && isTokenExpiredOrExpiringSoon(storedToken, 0)) {
+          clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+          handleLogout({
+            errorMessage: isProtectedRoute ? 'Session expired. Please log in again.' : '',
+            preserveIdentifier: true,
+          });
+          return;
+        }
+
+        setView('restoring');
         try {
           let activeToken = storedToken;
           if (isTokenExpiredOrExpiringSoon(storedToken, 15000)) {
@@ -624,25 +636,28 @@ function App() {
 
           if (cancelled) return;
 
-          // Use fetchEmails & profile as a validation call (interceptor handles 401 refresh + single retry)
-          const [res, meRes] = await Promise.all([
-            axios.get(`${API_BASE}/emails/list`, {
-              headers: { Authorization: `Bearer ${activeToken}` },
-              _suppressSessionExpiredCallback: true,
-            }),
-            axios.get(`${API_BASE}/users/me`, {
-              headers: { Authorization: `Bearer ${activeToken}` },
-              _suppressSessionExpiredCallback: true,
-            }),
-          ]);
+          // Validate session with /users/me first before firing other protected calls
+          const meRes = await axios.get(`${API_BASE}/users/me`, {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            _suppressSessionExpiredCallback: true,
+          });
 
           if (cancelled) return;
 
           const latestToken = authManager.getActiveAccessToken() || activeToken;
 
-          if (res.data.success && meRes.data.success) {
+          if (meRes.data.success) {
+            const res = await axios.get(`${API_BASE}/emails/list`, {
+              headers: { Authorization: `Bearer ${latestToken}` },
+              _suppressSessionExpiredCallback: true,
+            });
+
+            if (cancelled) return;
+
             setAccessToken(latestToken);
-            setUserEmails(res.data.data.emails);
+            if (res.data.success) {
+              setUserEmails(res.data.data.emails);
+            }
             const profile = meRes.data.data;
             setProfileData(profile);
             setFormData(prev => ({
@@ -665,7 +680,9 @@ function App() {
               }
             }
           } else {
-            handleLogout({ errorMessage: 'Session expired. Please log in again.' });
+            handleLogout({
+              errorMessage: isProtectedRoute ? 'Session expired. Please log in again.' : '',
+            });
           }
         } catch (err) {
           if (cancelled || isCancelledError(err)) return;
@@ -688,8 +705,12 @@ function App() {
             return;
           }
 
+          if (isGenuineAuthFailure(err)) {
+            clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+          }
+
           handleLogout({
-            errorMessage: isGenuineAuthFailure(err) ? 'Session expired. Please log in again.' : '',
+            errorMessage: isProtectedRoute && isGenuineAuthFailure(err) ? 'Session expired. Please log in again.' : '',
           });
         }
       };
@@ -760,6 +781,7 @@ function App() {
 
   // API CALLS
   const fetchEmails = async (token) => {
+    if (!token) return;
     try {
       const res = await axios.get(`${API_BASE}/emails/list`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -775,6 +797,7 @@ function App() {
   };
 
   const fetchSessions = async (token) => {
+    if (!token) return;
     try {
       const res = await axios.get(`${API_BASE}/auth/sessions`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -790,6 +813,7 @@ function App() {
   };
 
   const fetchExternalSessions = async (token) => {
+    if (!token) return;
     try {
       const res = await axios.get(`${API_BASE}/auth/sessions/external`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -950,6 +974,7 @@ function App() {
 
 
   const fetchRecoveryInfo = async (token) => {
+    if (!token) return;
     try {
       const res = await axios.get(`${API_BASE}/users/recovery`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -958,11 +983,14 @@ function App() {
         setRecoveryInfo(res.data.data);
       }
     } catch (err) {
-      console.error("Failed to fetch recovery info", err);
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch recovery info", err?.response?.status || err?.message);
+      }
     }
   };
 
   const fetchAuthenticatorAccounts = async (token) => {
+    if (!token) return;
     try {
       const res = await axios.get(`${API_BASE}/users/2fa/accounts`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -971,7 +999,9 @@ function App() {
         setAuthenticatorAccounts(res.data.data);
       }
     } catch (err) {
-      console.error("Failed to fetch authenticator accounts", err);
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch authenticator accounts", err?.response?.status || err?.message);
+      }
     }
   };
 
@@ -1218,6 +1248,7 @@ function App() {
   };
 
   const handleForgotInModal = () => {
+    authManager.cancelPendingRequests('Entered account recovery from modal');
     setShowChangePasswordModal(false);
     const email = profileData?.email || formData.identifier;
     setFormData(prev => ({ ...prev, identifier: email }));
@@ -2136,6 +2167,7 @@ function App() {
   };
 
   const handleForgotPasswordClick = async () => {
+    authManager.cancelPendingRequests('Entered account recovery');
     setError('');
     const normalizedEmail = normalizeIdentifier(formData.identifier);
     if (normalizedEmail) {
@@ -2341,6 +2373,12 @@ function App() {
         otp: formData.otp,
         newPassword: formData.newPassword,
       });
+      // Backend revokes all active refresh tokens on password reset; clear stale cached tokens for this account
+      authManager.cancelPendingRequests('Password reset completed');
+      const updated = clearExpiredAccountInStorage(localStorage, { email: result.identifier }, { removeAccountEntry: true });
+      setAccounts(updated);
+      authManager.clearActiveSessionStorage();
+      resetInMemoryUserState();
       setFormData(prev => ({
         ...prev,
         identifier: result.identifier,
@@ -2349,6 +2387,7 @@ function App() {
         newPassword: '',
         confirmPassword: '',
       }));
+      setUseSavedAccount(false);
       setView('login-password');
       showAlert('Password reset successfully.');
     } catch (err) {
@@ -2394,6 +2433,7 @@ function App() {
   };
 
   const fetchFullProfile = async (token) => {
+    if (!token) return;
     setLoading(true);
     try {
       const [meRes, settingsRes, recoveryRes] = await Promise.all([

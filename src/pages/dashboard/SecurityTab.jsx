@@ -623,8 +623,11 @@ const SecurityTab = () => {
         otp: localOtp,
         newPassword: localNewPassword,
       });
-      showAlert("Password reset successfully");
       closeChangePasswordModal();
+      showAlert("Password reset successfully. Please sign in with your new password.");
+      if (handleLogout) {
+        handleLogout({ errorMessage: '' });
+      }
     } catch (err) {
       setLocalError(err.isValidationError ? err.message : formatRecoveryError(err, 'reset-password'));
     } finally {
