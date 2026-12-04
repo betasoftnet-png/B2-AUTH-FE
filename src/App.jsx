@@ -55,6 +55,24 @@ import bitToolLogo from './assets/BIT-TOOL-2.png';
 import * as OTPAuth from 'otpauth';
 import { QRCodeSVG } from 'qrcode.react';
 import './App.css';
+import {
+  STORAGE_KEYS,
+  buildAccountTokenRedirectUrl,
+  buildOAuthSearchString,
+  clearExpiredAccountInStorage,
+  createAuthSessionManager,
+  doesTokenMatchAccount,
+  getAccountKey,
+  getSafeErrorMessage,
+  isCancelledError,
+  isGenuineAuthFailure,
+  isTokenExpiredOrExpiringSoon,
+  isTransientNetworkOrServerError,
+  parseOAuthParams,
+  readStoredAccounts,
+  saveOAuthParamsToSession,
+  upsertAccountInStorage,
+} from './services/authSession';
 
 const AuthenticatorCode = ({ secret }) => {
   const [code, setCode] = useState('000000');
@@ -95,6 +113,7 @@ const AuthenticatorCode = ({ secret }) => {
 };
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8080/api';
+const LEGAL_ROUTES = new Set(['/privacy-policy', '/terms-and-conditions']);
 
 
 const getInitialView = () => {
@@ -103,11 +122,13 @@ const getInitialView = () => {
   
   const params = new URLSearchParams(window.location.search);
   const refId = params.get('reference_id') || params.get('verification_id');
-  const cid = params.get('client_id');
+  const cid = params.get('client_id') || params.get('clientId');
   
-  const storedToken = localStorage.getItem('bnx_accessToken');
-  const storedUser = localStorage.getItem('bnx_userData');
-  
+  const storedToken = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+  const storedUser = localStorage.getItem(STORAGE_KEYS.USER_DATA);
+  const storedAccounts = readStoredAccounts();
+
+  if (cid && storedAccounts.length > 0 && !refId) return 'account-selection';
   if (storedToken && storedUser && !refId && !cid) return 'restoring';
   
   return 'login-email';
@@ -127,11 +148,27 @@ function App() {
   const [fetchingSignupGstins, setFetchingSignupGstins] = useState(false);
   const [vkycUrl, setVkycUrl] = useState('');
 
-  // OAuth Context
-  const [clientId, setClientId] = useState('');
-  const [redirectUri, setRedirectUri] = useState('');
-  const [state, setState] = useState('');
-  const [registrationMode, setRegistrationMode] = useState(''); // business, child, public
+  // OAuth Context (preserve client_id, redirect_uri, state, mode, and PKCE parameters)
+  const [oauthParams, setOauthParams] = useState(() => parseOAuthParams());
+  const [clientId, setClientId] = useState(() => oauthParams.clientId || '');
+  const [redirectUri, setRedirectUri] = useState(() => oauthParams.redirectUri || '');
+  const [state, setState] = useState(() => oauthParams.state || '');
+  const [registrationMode, setRegistrationMode] = useState(() => oauthParams.registrationMode || ''); // business, child, public
+  const oauthParamsRef = useRef(oauthParams);
+  useEffect(() => {
+    const next = {
+      ...oauthParamsRef.current,
+      ...oauthParams,
+      clientId,
+      redirectUri,
+      state,
+      registrationMode,
+    };
+    oauthParamsRef.current = next;
+    if (next.clientId) {
+      saveOAuthParamsToSession(next);
+    }
+  }, [oauthParams, clientId, redirectUri, state, registrationMode]);
   const [businessSignupType, setBusinessSignupType] = useState('secondary'); // primary, secondary
   const [primaryBusinessStep, setPrimaryBusinessStep] = useState(0);
   const [primaryBusinessData, setPrimaryBusinessData] = useState({ size: 'small', cin: '', pan: '', gstin: '', industry: '' });
@@ -213,6 +250,19 @@ function App() {
   const [fetchingGstins, setFetchingGstins] = useState(false);
   const topbarRightRef = useRef(null);
   const signupSubmitRef = useRef(false);
+  const loginInFlightRef = useRef(false);
+  const selectAccountInFlightRef = useRef(false);
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+
+  const [authManager] = useState(() =>
+    createAuthSessionManager({
+      axiosInstance: axios,
+      apiBase: API_BASE,
+    })
+  );
 
   const showAlert = (message, type = 'success') => {
     setCustomAlert({ show: true, message, type });
@@ -228,14 +278,23 @@ function App() {
 
   const showLegalPage = (documentKey) => {
     const path = documentKey === 'privacy' ? '/privacy-policy' : '/terms-and-conditions';
+    if (oauthParamsRef.current?.clientId) {
+      saveOAuthParamsToSession(oauthParamsRef.current);
+    }
     window.history.pushState({}, '', path);
     setError('');
     setView(`legal-${documentKey}`);
   };
 
   const leaveLegalPage = () => {
-    window.history.pushState({}, '', '/');
-    setView(accessToken || localStorage.getItem('bnx_accessToken') ? 'dashboard' : 'login-email');
+    const search = buildOAuthSearchString(oauthParamsRef.current);
+    window.history.pushState({}, '', `/${search}`);
+    if (oauthParamsRef.current?.clientId) {
+      const storedAccounts = readStoredAccounts();
+      setView(storedAccounts.length > 0 ? 'account-selection' : 'login-email');
+      return;
+    }
+    setView(accessToken || localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN) ? 'dashboard' : 'login-email');
   };
 
   useEffect(() => {
@@ -279,55 +338,162 @@ function App() {
     };
   }, [showAccountSwitcher]);
 
-  const handleLogout = () => {
-    localStorage.removeItem('bnx_accessToken');
-    localStorage.removeItem('bnx_userData');
+  const resetInMemoryUserState = () => {
     setAccessToken('');
+    setTempToken('');
     setUserEmails([]);
     setSessions([]);
     setExternalSessions([]);
+    setProfileData(null);
+    setSettingsData(null);
+    setAuthenticatorAccounts([]);
+    setRecoveryInfo({ recoveryEmail: '', phoneNumber: '' });
+    setShow2faRecovery(false);
+    setShowAccountSwitcher(false);
+    setSuccessMessage('');
+  };
+
+  const handleLogout = (options = {}) => {
+    const {
+      errorMessage = '',
+      preserveIdentifier = true,
+      toAccountSelection = false,
+    } = options && typeof options === 'object' && !options.nativeEvent ? options : {};
+
+    authManager.cancelPendingRequests('User logged out');
+    authManager.clearActiveSessionStorage();
+    resetInMemoryUserState();
+    setLoading(false);
+    setError(errorMessage);
+
+    const lastId = preserveIdentifier ? (localStorage.getItem(STORAGE_KEYS.LAST_IDENTIFIER) || '') : '';
     setFormData({
-      identifier: localStorage.getItem('bnx_last_identifier') || '', password: '', username: '', firstName: '', lastName: '',
+      identifier: lastId, password: '', username: '', firstName: '', lastName: '',
       emailName: '', otp: '', newPassword: '', confirmPassword: '',
       businessName: '', businessType: '', registrationNumber: '',
       ownerFirstName: '', ownerLastName: '', domain: '', dob: '',
+      parentName: '', parentEmail: '', parentPhone: '', parentOtp: '',
+      mobileNumber: '', mobileOtp: ''
     });
-    setUseSavedAccount(!!localStorage.getItem('bnx_last_identifier'));
+    setUseSavedAccount(Boolean(lastId && !errorMessage));
     setOnboardingStep(1);
+
+    const currentOAuth = oauthParamsRef.current;
+    const search = buildOAuthSearchString(currentOAuth);
+    const currentAccounts = readStoredAccounts();
+    setAccounts(currentAccounts);
+
+    if (toAccountSelection && currentAccounts.length > 0) {
+      setView('account-selection');
+    } else {
+      setView('login-email');
+    }
+
+    if (window.location.pathname !== '/' && !LEGAL_ROUTES.has(window.location.pathname)) {
+      navigate(`/${search}`, { replace: true });
+    }
+  };
+
+  const handleUseAnotherAccount = () => {
+    authManager.cancelPendingRequests('Use another account');
+    authManager.clearActiveSessionStorage();
+    resetInMemoryUserState();
+    setLoading(false);
+    setError('');
+    setUseSavedAccount(false);
+    setFormData(prev => ({ ...prev, identifier: '', password: '', otp: '' }));
     setView('login-email');
   };
 
+  const handleSwitchAccountSelection = () => {
+    authManager.cancelPendingRequests('Switch account selection');
+    authManager.clearActiveSessionStorage();
+    resetInMemoryUserState();
+    setLoading(false);
+    setError('');
+    setUseSavedAccount(false);
+    setFormData(prev => ({ ...prev, password: '', otp: '' }));
+    setView('account-selection');
+  };
+
   useEffect(() => {
-    const interceptor = axios.interceptors.response.use(
-      response => response,
-      error => {
-        if (error.response?.status === 401) {
-          console.warn("Session expired or unauthorized (401). Logging out...");
-          handleLogout();
+    authManager.setCallbacks({
+      onSessionUpdated: ({ accessToken: nextToken, accounts: nextAccounts, isActive }) => {
+        if (Array.isArray(nextAccounts)) {
+          setAccounts(nextAccounts);
         }
-        return Promise.reject(error);
+        if (isActive && nextToken) {
+          setAccessToken(nextToken);
+        }
+      },
+      onSessionExpired: ({ error: expiredErr }) => {
+        const currentView = viewRef.current;
+        // Never show session-expired or log out during initial login/signup/forgot-password
+        if (
+          currentView === 'login-email' ||
+          currentView === 'login-password' ||
+          currentView === 'login-2fa' ||
+          currentView.startsWith('signup') ||
+          currentView.startsWith('forgot')
+        ) {
+          return;
+        }
+        const msg = getSafeErrorMessage(expiredErr, 'Session expired. Please log in again.');
+        handleLogout({ errorMessage: msg });
+      },
+    });
+
+    const eject = authManager.installInterceptors();
+
+    const handleStorageSync = (event) => {
+      if (!event.key || ![STORAGE_KEYS.ACCOUNTS, STORAGE_KEYS.ACCESS_TOKEN, STORAGE_KEYS.USER_DATA].includes(event.key)) {
+        return;
       }
-    );
-    return () => axios.interceptors.response.eject(interceptor);
+
+      const latestAccounts = readStoredAccounts();
+      setAccounts(latestAccounts);
+
+      const latestToken = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN) || '';
+      const latestUserRaw = localStorage.getItem(STORAGE_KEYS.USER_DATA);
+      const isInOAuthAuthView =
+        Boolean(oauthParamsRef.current?.clientId) &&
+        ['account-selection', 'login-email', 'login-password', 'login-2fa'].includes(viewRef.current);
+
+      if (isInOAuthAuthView) {
+        return;
+      }
+
+      if (!latestToken || !latestUserRaw) {
+        if (viewRef.current === 'dashboard' || ['/dashboard', '/security', '/settings', '/activity'].includes(window.location.pathname)) {
+          authManager.cancelPendingRequests('Logged out in another tab');
+          resetInMemoryUserState();
+          setView('login-email');
+          navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`, { replace: true });
+        }
+        return;
+      }
+
+      setAccessToken(prev => (prev !== latestToken ? latestToken : prev));
+    };
+
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener('storage', handleStorageSync);
+      eject();
+    };
   }, []);
 
-  const saveAccount = (token, userData) => {
-    const storedAccounts = JSON.parse(localStorage.getItem('bnx_accounts') || '[]');
-    // Avoid duplicates by email/username
-    const filteredAccounts = storedAccounts.filter(acc => acc.userData.email !== userData.email);
-    // Use accountType and isPrimary from backend response
-    const updatedAccounts = [{
+  const saveAccount = (token, userData, refreshToken = '', tokenMeta = {}) => {
+    const updatedAccounts = upsertAccountInStorage(localStorage, {
       token,
-      userData: {
-        ...userData,
-        accountType: userData.accountType, // Will be BUSINESS, PUBLIC, or CHILD
-        isPrimary: userData.isPrimary || false
-      }
-    }, ...filteredAccounts];
-    localStorage.setItem('bnx_accounts', JSON.stringify(updatedAccounts));
-    localStorage.setItem('bnx_accessToken', token);
-    localStorage.setItem('bnx_userData', JSON.stringify(userData));
+      refreshToken,
+      userData,
+      accessTokenExpiresIn: tokenMeta.accessTokenExpiresIn,
+      refreshTokenExpiresIn: tokenMeta.refreshTokenExpiresIn,
+      setAsActive: true,
+    });
     setAccounts(updatedAccounts);
+    return updatedAccounts;
   };
 
   const handleVerificationCallback = async (refId) => {
@@ -372,22 +538,19 @@ function App() {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const params = new URLSearchParams(window.location.search);
     const refId = params.get('reference_id') || params.get('verification_id');
-    const cid = params.get('client_id') || params.get('clientId');
-    const ruriRaw = params.get('redirect_uri') || params.get('redirectUri') || params.get('redirect_url');
-    let ruri = ruriRaw ? ruriRaw.trim() : '';
-    if (ruri) {
-      try {
-        if (ruri.includes('%3A') || ruri.includes('%3a') || ruri.includes('%2F') || ruri.includes('%2f')) {
-          ruri = decodeURIComponent(ruri);
-        }
-      } catch (e) {
-        console.warn('Failed to decode redirect_uri:', e);
-      }
-    }
+    const parsedOAuth = parseOAuthParams(window.location.search, window.location.pathname, window.sessionStorage);
 
-    if (window.location.pathname === '/privacy-policy' || window.location.pathname === '/terms-and-conditions') {
+    if (LEGAL_ROUTES.has(window.location.pathname)) {
+      if (parsedOAuth.clientId) {
+        setOauthParams(parsedOAuth);
+        setClientId(parsedOAuth.clientId);
+        setRedirectUri(parsedOAuth.redirectUri);
+        setState(parsedOAuth.state);
+        setRegistrationMode(parsedOAuth.registrationMode);
+      }
       return;
     }
 
@@ -399,38 +562,73 @@ function App() {
       }
     }
 
-    setClientId(cid || '');
-    setRedirectUri(ruri || '');
-    setState(params.get('state') || '');
-    setRegistrationMode(params.get('mode') || '');
+    setOauthParams(parsedOAuth);
+    setClientId(parsedOAuth.clientId);
+    setRedirectUri(parsedOAuth.redirectUri);
+    setState(parsedOAuth.state);
+    setRegistrationMode(parsedOAuth.registrationMode);
 
     // Session Restoration Logic
-    const storedToken = localStorage.getItem('bnx_accessToken');
-    const storedUser = localStorage.getItem('bnx_userData');
-    const storedAccounts = JSON.parse(localStorage.getItem('bnx_accounts') || '[]');
+    const storedToken = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+    const storedRefreshToken = authManager.getActiveRefreshToken();
+    const storedUserRaw = localStorage.getItem(STORAGE_KEYS.USER_DATA);
+    const storedAccounts = readStoredAccounts();
     setAccounts(storedAccounts);
 
-    // 1. If it's an OAuth flow (cid present) and we have accounts, show selection
-    if (cid && storedAccounts.length > 0) {
+    // 1. If it's an OAuth flow (clientId present) and we have accounts, show selection
+    if (parsedOAuth.clientId && storedAccounts.length > 0) {
       setView('account-selection');
       return;
     }
 
     // 2. Regular Session Restoration
-    if (storedToken && storedUser && !refId && !cid) {
+    if (storedToken && storedUserRaw && !refId && !parsedOAuth.clientId) {
       const validateAndRestore = async () => {
         setView('restoring');
+        let parsedUser = null;
         try {
-          const userData = JSON.parse(storedUser);
+          parsedUser = JSON.parse(storedUserRaw);
+        } catch {
+          handleLogout({ preserveIdentifier: true });
+          return;
+        }
 
-          // Use fetchEmails & profile as a validation call
+        if (!doesTokenMatchAccount(storedToken, parsedUser, storedAccounts)) {
+          handleLogout({ preserveIdentifier: true });
+          return;
+        }
+
+        try {
+          let activeToken = storedToken;
+          if (isTokenExpiredOrExpiringSoon(storedToken, 15000)) {
+            const refreshed = await authManager.ensureValidAccessTokenForAccount({
+              token: storedToken,
+              refreshToken: storedRefreshToken,
+              userData: parsedUser,
+            });
+            activeToken = refreshed.accessToken;
+          }
+
+          if (cancelled) return;
+
+          // Use fetchEmails & profile as a validation call (interceptor handles 401 refresh + single retry)
           const [res, meRes] = await Promise.all([
-            axios.get(`${API_BASE}/emails/list`, { headers: { Authorization: `Bearer ${storedToken}` } }),
-            axios.get(`${API_BASE}/users/me`, { headers: { Authorization: `Bearer ${storedToken}` } })
+            axios.get(`${API_BASE}/emails/list`, {
+              headers: { Authorization: `Bearer ${activeToken}` },
+              _suppressSessionExpiredCallback: true,
+            }),
+            axios.get(`${API_BASE}/users/me`, {
+              headers: { Authorization: `Bearer ${activeToken}` },
+              _suppressSessionExpiredCallback: true,
+            }),
           ]);
 
+          if (cancelled) return;
+
+          const latestToken = authManager.getActiveAccessToken() || activeToken;
+
           if (res.data.success && meRes.data.success) {
-            setAccessToken(storedToken);
+            setAccessToken(latestToken);
             setUserEmails(res.data.data.emails);
             const profile = meRes.data.data;
             setProfileData(profile);
@@ -441,10 +639,10 @@ function App() {
               lastName: profile.lastName || ''
             }));
             // fetch others in parallel
-            fetchSessions(storedToken);
-            fetchExternalSessions(storedToken);
-            fetchRecoveryInfo(storedToken);
-            
+            fetchSessions(latestToken);
+            fetchExternalSessions(latestToken);
+            fetchRecoveryInfo(latestToken);
+
             if (profile.accountType === 'BUSINESS' && !profile.onboarded) {
               setView('signup-business-onboarding');
             } else {
@@ -454,15 +652,40 @@ function App() {
               }
             }
           } else {
-            handleLogout();
+            handleLogout({ errorMessage: 'Session expired. Please log in again.' });
           }
         } catch (err) {
-          console.error("Session restoration failed", err);
-          handleLogout();
+          if (cancelled || isCancelledError(err)) return;
+
+          if (isTransientNetworkOrServerError(err) || err.isTransient) {
+            // Do NOT log out users for temporary network or server errors
+            const latestToken = authManager.getActiveAccessToken() || storedToken;
+            setAccessToken(latestToken);
+            setFormData(prev => ({
+              ...prev,
+              identifier: parsedUser?.email || parsedUser?.username || '',
+              firstName: parsedUser?.firstName || '',
+              lastName: parsedUser?.lastName || ''
+            }));
+            setView(parsedUser?.accountType === 'BUSINESS' && !parsedUser?.onboarded ? 'signup-business-onboarding' : 'dashboard');
+            if (window.location.pathname === '/') {
+              navigate('/dashboard');
+            }
+            showAlert('Temporary connection issue. Some data may be unavailable until reconnected.', 'error');
+            return;
+          }
+
+          handleLogout({
+            errorMessage: isGenuineAuthFailure(err) ? 'Session expired. Please log in again.' : '',
+          });
         }
       };
       validateAndRestore();
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const resetSignupForm = () => {
@@ -532,7 +755,9 @@ function App() {
         setUserEmails(res.data.data.emails);
       }
     } catch (err) {
-      console.error("Failed to fetch emails", err);
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch emails", err?.response?.status || err?.message);
+      }
     }
   };
 
@@ -545,7 +770,9 @@ function App() {
         setSessions(res.data.data);
       }
     } catch (err) {
-      console.error("Failed to fetch sessions", err);
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch sessions", err?.response?.status || err?.message);
+      }
     }
   };
 
@@ -558,7 +785,9 @@ function App() {
         setExternalSessions(res.data.data);
       }
     } catch (err) {
-      console.error("Failed to fetch external sessions", err);
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch external sessions", err?.response?.status || err?.message);
+      }
     }
   };
 
@@ -1019,67 +1248,236 @@ function App() {
     }
   };
 
-  const handleSelectAccount = async (account) => {
-    const { token, userData } = account;
+  const finalizeAuthenticatedSession = async (authData, { isRecoveryFallback = false } = {}) => {
+    const token = authData?.accessToken;
+    const refreshToken = authData?.refreshToken || '';
+    const userAccountType = authData?.accountType;
+    const currentOAuth = oauthParamsRef.current;
+    const activeRegistrationMode = currentOAuth.registrationMode || registrationMode;
+    const activeClientId = currentOAuth.clientId || clientId;
+    const activeRedirectUri = currentOAuth.redirectUri || redirectUri;
+    const activeState = currentOAuth.state ?? state;
 
-    localStorage.setItem('bnx_last_identifier', userData.email);
-    setFormData(prev => ({ ...prev, identifier: userData.email, password: '' }));
-    setUseSavedAccount(true);
+    if (!token) {
+      setError('Authentication failed. Missing access token.');
+      return false;
+    }
 
-    // Check if the application requires a business or child account
-    if (registrationMode === 'business' && userData.accountType !== 'BUSINESS') {
+    if (activeRegistrationMode === 'business' && userAccountType !== 'BUSINESS') {
       setError('This application requires a Business account.');
-      return;
+      return false;
     }
 
-    if (registrationMode === 'child' && userData.accountType !== 'CHILD') {
+    if (activeRegistrationMode === 'child' && userAccountType !== 'CHILD') {
       setError('This application is restricted to Child accounts.');
-      return;
+      return false;
     }
 
-    setLoading(true);
+    const accountUserData = {
+      userId: authData.userId,
+      email: authData.email,
+      username: authData.username,
+      firstName: authData.firstName,
+      lastName: authData.lastName,
+      accountType: authData.accountType,
+      isPrimary: authData.isPrimary || false,
+      role: authData.role,
+      onboarded: authData.onboarded,
+      mailboxes: authData.mailboxes,
+    };
 
-    // Set as active session
-    localStorage.setItem('bnx_accessToken', token);
-    localStorage.setItem('bnx_userData', JSON.stringify(userData));
+    if (authData.email) {
+      localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, authData.email);
+    }
+
+    saveAccount(token, accountUserData, refreshToken, {
+      accessTokenExpiresIn: authData.accessTokenExpiresIn,
+      refreshTokenExpiresIn: authData.refreshTokenExpiresIn,
+    });
     setAccessToken(token);
 
-    if (clientId === 'account-ui' && redirectUri) {
-      window.location.href = `${redirectUri}?token=${token}`;
-    } else if (clientId && redirectUri) {
-      try {
-        const authRes = await axios.post(
-          `${API_BASE}/oauth/authorize`,
-          { clientId, redirectUri, state },
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
+    const isB2AuthFlow =
+      window.location.hostname.includes('b2auth.com') ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1';
 
-        if (authRes.data.success) {
-          const code = authRes.data.data.code;
-          window.location.href = `${redirectUri}?code=${code}&state=${state}`;
+    if (activeClientId === 'account-ui' && activeRedirectUri) {
+      window.location.href = buildAccountTokenRedirectUrl(activeRedirectUri, token);
+      return true;
+    }
+
+    if (activeClientId && activeRedirectUri) {
+      try {
+        const authResult = await authManager.authorizeOAuth({
+          clientId: activeClientId,
+          redirectUri: activeRedirectUri,
+          state: activeState,
+          token,
+          refreshToken,
+          userData: accountUserData,
+        });
+        window.location.href = authResult.redirectUrl;
+        return true;
+      } catch (authErr) {
+        if (isCancelledError(authErr)) {
+          return false;
         }
-      } catch (err) {
-        const ssoMsg = err.response?.data?.message || err.message || '';
-        if (err.response?.status === 400) {
-          setError(`SSO Error: ${ssoMsg}`);
+        console.error('SSO Authorization Error:', authErr?.response?.status || authErr?.message);
+        if (isTransientNetworkOrServerError(authErr) || authErr.isTransient) {
+          setError('Network or server error while completing authorization. Please try again.');
         } else {
-          setError('Session expired. Please log in again.');
-          // Remove expired from list
-          const updated = accounts.filter(acc => acc.userData.email !== userData.email);
-          setAccounts(updated);
-          localStorage.setItem('bnx_accounts', JSON.stringify(updated));
-          setView('login-email');
+          const ssoMsg = getSafeErrorMessage(authErr, 'SSO authorization failed');
+          setError(`SSO Error: ${ssoMsg}`);
         }
-      } finally {
-        setLoading(false);
+        return false;
       }
-    } else {
+    }
+
+    if (activeClientId && !activeRedirectUri) {
+      setError('Invalid OAuth request: missing redirect_uri.');
+      return false;
+    }
+
+    if (isB2AuthFlow || isRecoveryFallback) {
+      setFormData(prev => ({
+        ...prev,
+        identifier: authData.email || prev.identifier,
+        firstName: authData.firstName || '',
+        lastName: authData.lastName || '',
+      }));
       fetchEmails(token);
       fetchSessions(token);
       fetchExternalSessions(token);
       fetchRecoveryInfo(token);
+
+      if (authData.accountType === 'BUSINESS' && !authData.onboarded) {
+        setView('signup-business-onboarding');
+      } else {
+        setView('dashboard');
+        if (window.location.pathname === '/') navigate('/dashboard');
+      }
+      return true;
+    }
+
+    window.location.href = 'https://mail.bnxmail.com';
+    return true;
+  };
+
+  const handleSelectAccount = async (account) => {
+    if (selectAccountInFlightRef.current) return;
+    if (!account?.userData) return;
+
+    const { userData } = account;
+    const currentOAuth = oauthParamsRef.current;
+    const activeRegistrationMode = currentOAuth.registrationMode || registrationMode;
+    const activeClientId = currentOAuth.clientId || clientId;
+    const activeRedirectUri = currentOAuth.redirectUri || redirectUri;
+    const activeState = currentOAuth.state ?? state;
+
+    setError('');
+
+    // Check if the application requires a business or child account
+    if (activeRegistrationMode === 'business' && userData.accountType !== 'BUSINESS') {
+      setError('This application requires a Business account.');
+      return;
+    }
+
+    if (activeRegistrationMode === 'child' && userData.accountType !== 'CHILD') {
+      setError('This application is restricted to Child accounts.');
+      return;
+    }
+
+    selectAccountInFlightRef.current = true;
+    setLoading(true);
+
+    // Cancel any pending requests belonging to a previously active account
+    authManager.cancelPendingRequests('Switching to selected account');
+    const selectEpoch = authManager.getSessionEpoch();
+
+    try {
+      const validSession = await authManager.ensureValidAccessTokenForAccount(account);
+      if (selectEpoch !== authManager.getSessionEpoch()) {
+        return;
+      }
+
+      const activeToken = validSession.accessToken;
+      const activeRefresh = validSession.refreshToken;
+      const resolvedUser = validSession.userData || userData;
+
+      if (resolvedUser?.email) {
+        localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, resolvedUser.email);
+      }
+      authManager.setActiveSessionStorage({
+        token: activeToken,
+        refreshToken: activeRefresh,
+        userData: resolvedUser,
+      });
+      setAccessToken(activeToken);
+      setFormData(prev => ({ ...prev, identifier: resolvedUser.email || '', password: '' }));
+
+      if (activeClientId === 'account-ui' && activeRedirectUri) {
+        window.location.href = buildAccountTokenRedirectUrl(activeRedirectUri, activeToken);
+        return;
+      }
+
+      if (activeClientId && activeRedirectUri) {
+        const authResult = await authManager.authorizeOAuth({
+          clientId: activeClientId,
+          redirectUri: activeRedirectUri,
+          state: activeState,
+          token: activeToken,
+          refreshToken: activeRefresh,
+          userData: resolvedUser,
+        });
+        window.location.href = authResult.redirectUrl;
+        return;
+      }
+
+      if (activeClientId && !activeRedirectUri) {
+        setError('Invalid OAuth request: missing redirect_uri.');
+        return;
+      }
+
+      fetchEmails(activeToken);
+      fetchSessions(activeToken);
+      fetchExternalSessions(activeToken);
+      fetchRecoveryInfo(activeToken);
       setView('dashboard');
       if (window.location.pathname === '/') navigate('/dashboard');
+    } catch (err) {
+      if (isCancelledError(err) || selectEpoch !== authManager.getSessionEpoch()) {
+        return;
+      }
+
+      if (isTransientNetworkOrServerError(err) || err.isTransient) {
+        // Keep saved account intact on temporary network/server errors
+        setError('Network or server error. Please try again.');
+        return;
+      }
+
+      const status = err?.response?.status;
+      if (status === 400) {
+        setError(`SSO Error: ${getSafeErrorMessage(err, 'SSO authorization failed')}`);
+        return;
+      }
+
+      if (isGenuineAuthFailure(err)) {
+        const updated = clearExpiredAccountInStorage(localStorage, userData, { removeAccountEntry: true });
+        setAccounts(updated);
+        if (userData?.email) {
+          localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, userData.email);
+        }
+        setAccessToken('');
+        setUseSavedAccount(false);
+        setFormData(prev => ({ ...prev, identifier: userData.email || '', password: '' }));
+        setError(getSafeErrorMessage(err, 'Session expired. Please log in again.'));
+        setView('login-email');
+        return;
+      }
+
+      setError(getSafeErrorMessage(err, 'Unable to sign in with selected account. Please try again.'));
+    } finally {
+      selectAccountInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -1160,10 +1558,16 @@ function App() {
 
   const handleLogin = async (e) => {
     e.preventDefault();
+    if (loginInFlightRef.current) return;
+
+    loginInFlightRef.current = true;
     setLoading(true);
     setError('');
 
-    localStorage.setItem('bnx_last_identifier', formData.identifier);
+    // Cancel any lingering requests from a previous session before authenticating
+    authManager.cancelPendingRequests('Starting login');
+
+    localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, formData.identifier);
     const normalizedEmail = normalizeIdentifier(formData.identifier);
 
     try {
@@ -1177,97 +1581,25 @@ function App() {
 
         if (data.status === '2FA_REQUIRED') {
           setTempToken(data.tempToken);
+          setFormData(prev => ({ ...prev, otp: '' }));
           setView('login-2fa');
-          setLoading(false);
           return;
         }
 
-        const userData = data;
-        const token = userData.accessToken;
-        const userAccountType = userData.accountType;
-
-        if (registrationMode === 'business' && userAccountType !== 'BUSINESS') {
-          setError('This application requires a Business account.');
-          setLoading(false);
-          return;
-        }
-
-        if (registrationMode === 'child' && userAccountType !== 'CHILD') {
-          setError('This application is restricted to Child accounts.');
-          setLoading(false);
-          return;
-        }
-
-        const isB2AuthFlow = window.location.hostname.includes('b2auth.com') || window.location.hostname === 'localhost';
-
-        if (isB2AuthFlow && !clientId) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-
-          setFormData(prev => ({ ...prev, identifier: userData.email, firstName: userData.firstName, lastName: userData.lastName }));
-          setAccessToken(token);
-          fetchEmails(token);
-          fetchSessions(token);
-          fetchExternalSessions(token);
-          fetchRecoveryInfo(token);
-          
-          if (userData.accountType === 'BUSINESS' && !userData.onboarded) {
-            setView('signup-business-onboarding');
-          } else {
-            setView('dashboard');
-            if (window.location.pathname === '/') navigate('/dashboard');
-          }
-        } else if (clientId === 'account-ui' && redirectUri) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-          window.location.href = `${redirectUri}?token=${token}`;
-        } else if (clientId && redirectUri) {
-          // Still save the account for future use
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-
-        try {
-          const authRes = await axios.post(
-            `${API_BASE}/oauth/authorize`,
-            { clientId, redirectUri, state },
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-
-          if (authRes.data.success) {
-            const code = authRes.data.data.code;
-            window.location.href = `${redirectUri}?code=${code}&state=${state}`;
-          }
-        } catch (authErr) {
-          console.error("SSO Authorization Error:", authErr);
-          const ssoMsg = authErr.response?.data?.message || authErr.message || 'SSO authorization failed';
-          setError(`SSO Error: ${ssoMsg}`);
-          return;
-        }
-        } else {
-          window.location.href = 'https://mail.bnxmail.com';
-        }
+        await finalizeAuthenticatedSession(data);
+      } else {
+        setError(loginRes.data.message || 'Invalid email or password. Please try again.');
       }
     } catch (err) {
-      console.error("Login Error:", err);
-      const rawMsg = err.response?.data?.message || err.message || '';
+      if (isCancelledError(err)) return;
+
+      console.error('Login Error:', err?.response?.status || err?.message);
+      if (isTransientNetworkOrServerError(err)) {
+        setError('Unable to connect to server. Please check your connection and try again.');
+        return;
+      }
+
+      const rawMsg = err.response?.data?.message || '';
       const status = err.response?.status;
       const isInvalidCredentials =
         status === 401 ||
@@ -1285,12 +1617,16 @@ function App() {
         setError(rawMsg || 'Invalid email or password. Please try again.');
       }
     } finally {
+      loginInFlightRef.current = false;
       setLoading(false);
     }
   };
 
   const handleVerifyLogin2fa = async (e) => {
     e.preventDefault();
+    if (loginInFlightRef.current) return;
+
+    loginInFlightRef.current = true;
     setLoading(true);
     setError('');
     try {
@@ -1299,73 +1635,19 @@ function App() {
         code: formData.otp
       });
       if (res.data.success) {
-        const userData = res.data.data;
-        const token = userData.accessToken;
-
-        const isB2AuthFlow = window.location.hostname.includes('b2auth.com') || window.location.hostname === 'localhost';
-
-        if (isB2AuthFlow && !clientId) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-
-          setFormData(prev => ({ ...prev, identifier: userData.email, firstName: userData.firstName, lastName: userData.lastName }));
-          setAccessToken(token);
-          fetchEmails(token);
-          fetchSessions(token);
-          fetchExternalSessions(token);
-          fetchRecoveryInfo(token);
-          setView('dashboard');
-          if (window.location.pathname === '/') navigate('/dashboard');
-        } else if (clientId === 'account-ui' && redirectUri) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-          window.location.href = `${redirectUri}?token=${token}`;
-        } else if (clientId && redirectUri) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-
-        try {
-          const authRes = await axios.post(
-            `${API_BASE}/oauth/authorize`,
-            { clientId, redirectUri, state },
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-
-          if (authRes.data.success) {
-            const code = authRes.data.data.code;
-            window.location.href = `${redirectUri}?code=${code}&state=${state}`;
-          }
-        } catch (authErr) {
-          console.error("SSO Authorization Error:", authErr);
-          const ssoMsg = authErr.response?.data?.message || authErr.message || 'SSO authorization failed';
-          setError(`SSO Error: ${ssoMsg}`);
-          return;
-        }
-        } else {
-          window.location.href = 'https://mail.bnxmail.com';
-        }
+        await finalizeAuthenticatedSession(res.data.data);
+      } else {
+        setError(res.data.message || 'Invalid 2FA code');
       }
     } catch (err) {
-      setError(err.response?.data?.message || 'Invalid 2FA code');
+      if (isCancelledError(err)) return;
+      if (isTransientNetworkOrServerError(err)) {
+        setError('Unable to connect to server. Please try again.');
+      } else {
+        setError(err.response?.data?.message || 'Invalid 2FA code');
+      }
     } finally {
+      loginInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -1653,7 +1935,10 @@ function App() {
         const mailRes = await axios.post(
           `${API_BASE}/emails/create`,
           { emailName: formData.username, password: formData.password, isPrimary: true },
-          { headers: { Authorization: `Bearer ${token}` } }
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            _suppressSessionExpiredCallback: true,
+          }
         );
         if (mailRes.data.success) {
           setFormData(prev => ({ ...prev, identifier: mailRes.data.data.email }));
@@ -1816,7 +2101,10 @@ function App() {
       const mailRes = await axios.post(
         `${API_BASE}/emails/create`,
         { emailName: formData.emailName, password: formData.password, isPrimary: true },
-        { headers: { Authorization: `Bearer ${tempToken}` } }
+        {
+          headers: { Authorization: `Bearer ${tempToken}` },
+          _suppressSessionExpiredCallback: true,
+        }
       );
       if (mailRes.data.success) {
         setFormData({ ...formData, identifier: mailRes.data.data.email });
@@ -1926,10 +2214,13 @@ function App() {
 
   const handleVerify2faRecoveryOtp = async (e) => {
     e.preventDefault();
+    if (loginInFlightRef.current) return;
     if (!formData.otp) {
       setError('Please enter the code from your email');
       return;
     }
+
+    loginInFlightRef.current = true;
     setLoading(true);
     setError('');
     try {
@@ -1938,57 +2229,19 @@ function App() {
         otp: formData.otp
       });
       if (res.data.success) {
-        const token = res.data.data.accessToken;
-        const userData = res.data.data;
-        saveAccount(token, userData);
-        setAccessToken(token);
-
-        if (clientId === 'account-ui' && redirectUri) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-          window.location.href = `${redirectUri}?token=${token}`;
-        } else if (clientId && redirectUri) {
-          saveAccount(token, {
-            email: userData.email,
-            username: userData.username,
-            firstName: userData.firstName,
-            lastName: userData.lastName,
-            accountType: userData.accountType,
-            isPrimary: userData.isPrimary
-          });
-
-          try {
-            const authRes = await axios.post(
-              `${API_BASE}/oauth/authorize`,
-              { clientId, redirectUri, state },
-              { headers: { Authorization: `Bearer ${token}` } }
-            );
-            if (authRes.data.success) {
-              const code = authRes.data.data.code;
-              window.location.href = `${redirectUri}?code=${code}&state=${state}`;
-              return;
-            }
-          } catch (oauthErr) {
-            console.error("OAuth Authorization failed after 2FA recovery", oauthErr);
-          }
-        }
-
-        fetchEmails(res.data.data.accessToken);
-        fetchSessions(res.data.data.accessToken);
-        fetchExternalSessions(res.data.data.accessToken);
-        fetchRecoveryInfo(res.data.data.accessToken);
-        setView('dashboard');
-        if (window.location.pathname === '/') navigate('/dashboard');
+        await finalizeAuthenticatedSession(res.data.data, { isRecoveryFallback: true });
+      } else {
+        setError(res.data.message || 'Invalid recovery code');
       }
     } catch (err) {
-      setError(err.response?.data?.message || 'Invalid recovery code');
+      if (isCancelledError(err)) return;
+      if (isTransientNetworkOrServerError(err)) {
+        setError('Unable to connect to server. Please try again.');
+      } else {
+        setError(err.response?.data?.message || 'Invalid recovery code');
+      }
     } finally {
+      loginInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -2022,26 +2275,35 @@ function App() {
   };
 
   const handleSwitchAccount = (account) => {
-    localStorage.setItem('bnx_accessToken', account.token);
-    localStorage.setItem('bnx_userData', JSON.stringify(account.userData));
-    setAccessToken(account.token);
+    authManager.cancelPendingRequests('Switching account');
+    resetInMemoryUserState();
+    setError('');
+    authManager.setActiveSessionStorage({
+      token: account.token || '',
+      refreshToken: account.refreshToken || '',
+      userData: account.userData || null,
+    });
+    if (account.userData?.email) {
+      localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, account.userData.email);
+    }
+    setAccessToken(account.token || '');
     setShowAccountSwitcher(false);
     window.location.reload();
   };
 
   const handleSignOutAll = () => {
-    localStorage.removeItem('bnx_accessToken');
-    localStorage.removeItem('bnx_userData');
-    localStorage.removeItem('bnx_accounts');
-    localStorage.removeItem('bnx_last_identifier');
+    authManager.cancelPendingRequests('Sign out of all accounts');
+    localStorage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.USER_DATA);
+    localStorage.removeItem(STORAGE_KEYS.ACCOUNTS);
+    localStorage.removeItem(STORAGE_KEYS.LAST_IDENTIFIER);
+    resetInMemoryUserState();
     setAccounts([]);
-    setAccessToken('');
-    setUserEmails([]);
-    setSessions([]);
-    setExternalSessions([]);
     setUseSavedAccount(false);
+    setError('');
     setView('login-email');
-    navigate('/');
+    navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`, { replace: true });
   };
 
   const fetchFullProfile = async (token) => {
@@ -2062,8 +2324,10 @@ function App() {
         });
       }
     } catch (err) {
-      console.error("Failed to fetch full profile:", err);
-      setError("Failed to load profile details");
+      if (!isCancelledError(err)) {
+        console.error("Failed to fetch full profile:", err?.response?.status || err?.message);
+        setError("Failed to load profile details");
+      }
     } finally {
       setLoading(false);
     }
@@ -2076,11 +2340,15 @@ function App() {
   };
 
   const handleAddAccount = () => {
+    authManager.cancelPendingRequests('Adding another account');
+    authManager.clearActiveSessionStorage();
+    resetInMemoryUserState();
+    setError('');
     setShowAccountSwitcher(false);
     setView('login-email');
     setUseSavedAccount(false);
     setFormData(prev => ({ ...prev, identifier: '', password: '' }));
-    navigate('/');
+    navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`);
   };
 
   if (view === 'legal-privacy' || view === 'legal-terms') {
@@ -2242,10 +2510,10 @@ function App() {
     handleMailFormSubmit, handleMakePrimary, handleOnboardingSubmit, handleProcessQR,
     handleProfileClick, handleRegisterProfile, handleResetPassword, handleRevokeExternalSession, handleRevokeSession,
     handleSelectAccount, handleSend2faRecoveryOtp, handleSendMobileOtp, handleSendOtp, handleSendParentOtp,
-    handleSignOutAll, handleSwitchAccount, handleUpdateRecovery, handleVerificationCallback, handleVerify2faRecoveryOtp,
+    handleSignOutAll, handleSwitchAccount, handleSwitchAccountSelection, handleUpdateRecovery, handleUseAnotherAccount, handleVerificationCallback, handleVerify2faRecoveryOtp,
     handleVerifyAndEnable2FA, handleCancel2FASetup, handleVerifyGst, handleVerifyLogin2fa, handleVerifyMobileOtp, handleVerifyOtp,
     handleVerifyPan, handleVerifyParentOtp, isEditingRecovery, language, leaveLegalPage, loading, manualAuthData,
-    mobileOtpStep, normalizeIdentifier, onboardingData, onboardingStep, panData,
+    mobileOtpStep, normalizeIdentifier, oauthParams, onboardingData, onboardingStep, panData,
     parentOtpSent, parseUserAgent, passwordForm, primaryBusinessData, primaryBusinessStep, profileData,
     recoveryInfo, recoveryOptions, redirectUri, registrationMode, resetSignupForm, saveAccount, selectedRecoveryMethod,
     sessions, setAccessToken, setAccounts, setAddAuthMode, setAuthenticatorAccounts, setBusinessSignupType,

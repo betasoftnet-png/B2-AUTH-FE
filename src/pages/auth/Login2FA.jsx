@@ -64,6 +64,11 @@ const Login2FA = () => {
                         To help keep your account safe, B2Auth wants to make sure it's really you.
                         Enter the 6-digit code from your <b>Authenticator App</b>.
                       </p>
+                      {error && (
+                        <div className="b2auth-inline-error" role="alert" style={{ marginBottom: '16px', textAlign: 'center' }}>
+                          {error}
+                        </div>
+                      )}
                       <div className="login-input-wrapper">
                         <input
                           type="text"
@@ -90,7 +95,10 @@ const Login2FA = () => {
                       <div style={{ marginTop: '16px' }}>
                         <button
                           type="button"
-                          onClick={() => setShow2faRecovery(true)}
+                          onClick={() => {
+                            if (setError) setError('');
+                            setShow2faRecovery(true);
+                          }}
                           style={{ background: 'none', border: 'none', color: '#4f46e5', cursor: 'pointer', fontSize: '13px', fontWeight: '600', display: 'block', margin: '0 auto' }}
                         >
                           Don't have your device? Try another way
@@ -112,6 +120,12 @@ const Login2FA = () => {
                       <p style={{ fontSize: '13px', color: '#64748b', marginBottom: '24px' }}>
                         We will send a 6-digit recovery code to your registered secondary email address.
                       </p>
+
+                      {error && (
+                        <div className="b2auth-inline-error" role="alert" style={{ marginBottom: '16px', textAlign: 'center' }}>
+                          {error}
+                        </div>
+                      )}
 
                       {successMessage && (
                         <div className="success-banner-elite" style={{ marginBottom: '16px' }}>
@@ -156,7 +170,10 @@ const Login2FA = () => {
                       <div style={{ marginTop: '16px' }}>
                         <button
                           type="button"
-                          onClick={() => setShow2faRecovery(false)}
+                          onClick={() => {
+                            if (setError) setError('');
+                            setShow2faRecovery(false);
+                          }}
                           style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: '13px', fontWeight: '600' }}
                         >
                           ← Back to Authenticator

@@ -1,0 +1,1047 @@
+import axios from 'axios';
+
+export const STORAGE_KEYS = {
+  ACCESS_TOKEN: 'bnx_accessToken',
+  REFRESH_TOKEN: 'bnx_refreshToken',
+  USER_DATA: 'bnx_userData',
+  ACCOUNTS: 'bnx_accounts',
+  LAST_IDENTIFIER: 'bnx_last_identifier',
+  OAUTH_PARAMS: 'bnx_oauth_flow',
+};
+
+const PUBLIC_AUTH_PATH_PREFIXES = [
+  '/auth/login',
+  '/auth/refresh',
+  '/auth/register',
+  '/auth/forgot-password',
+  '/auth/reset-password',
+  '/auth/child/',
+  '/auth/send-mobile-otp',
+  '/auth/verify-mobile-otp',
+  '/auth/verify-business',
+  '/auth/username-suggestions',
+  '/auth/fetch-gstins',
+  '/auth/system-status',
+  '/auth/appeal',
+  '/verification/status/',
+];
+
+const LEGAL_PATHS = new Set(['/privacy-policy', '/terms-and-conditions']);
+
+const safeJsonParse = (raw, fallback) => {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+};
+
+const extractPathname = (url = '') => {
+  if (!url) return '';
+  try {
+    const parsed = url.startsWith('http://') || url.startsWith('https://')
+      ? new URL(url)
+      : new URL(url, 'http://localhost');
+    return parsed.pathname.replace(/^\/api(?=\/|$)/, '') || '/';
+  } catch {
+    const clean = url.split('?')[0].split('#')[0];
+    return clean.replace(/^.*\/api(?=\/|$)/, '');
+  }
+};
+
+export const isPublicAuthEndpoint = (url) => {
+  const path = extractPathname(url);
+  return PUBLIC_AUTH_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+};
+
+export const isLogoutEndpoint = (url) => {
+  const path = extractPathname(url);
+  return path === '/auth/logout' || path.startsWith('/auth/logout/');
+};
+
+export const parseJwtClaims = (token) => {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const base64Url = parts[1];
+    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    let jsonStr;
+    if (typeof atob === 'function') {
+      const binary = atob(padded);
+      const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+      jsonStr = new TextDecoder().decode(bytes);
+    } else if (typeof globalThis !== 'undefined' && globalThis.Buffer) {
+      jsonStr = globalThis.Buffer.from(padded, 'base64').toString('utf8');
+    } else {
+      return null;
+    }
+    return JSON.parse(jsonStr);
+  } catch {
+    return null;
+  }
+};
+
+export const getJwtExpirationMs = (token) => {
+  const claims = parseJwtClaims(token);
+  if (!claims || typeof claims.exp !== 'number') return null;
+  return claims.exp * 1000;
+};
+
+export const isTokenExpiredOrExpiringSoon = (token, bufferMs = 30000) => {
+  if (!token || typeof token !== 'string') return true;
+  const claims = parseJwtClaims(token);
+  if (!claims) return true;
+  if (typeof claims.exp !== 'number') return false;
+  return Date.now() >= claims.exp * 1000 - bufferMs;
+};
+
+export const isTokenStrictlyExpired = (token) => {
+  return isTokenExpiredOrExpiringSoon(token, 0);
+};
+
+export const normalizeAccountEmail = (value) => {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+};
+
+export const getAccountKey = (accountOrUser) => {
+  if (!accountOrUser) return '';
+  const userData = accountOrUser.userData || accountOrUser;
+  if (userData.userId !== undefined && userData.userId !== null) {
+    return `id:${userData.userId}`;
+  }
+  const email = normalizeAccountEmail(userData.email || userData.username);
+  return email ? `email:${email}` : '';
+};
+
+export const doesTokenMatchAccount = (token, userData, allAccounts = []) => {
+  const claims = parseJwtClaims(token);
+  if (!claims || !userData) return false;
+
+  if (userData.userId !== undefined && userData.userId !== null && claims.userId !== undefined && claims.userId !== null) {
+    return Number(userData.userId) === Number(claims.userId);
+  }
+
+  const sub = normalizeAccountEmail(claims.sub);
+  if (!sub) return true;
+
+  const knownIdentifiers = new Set(
+    [
+      userData.email,
+      userData.username,
+      ...(Array.isArray(userData.mailboxes) ? userData.mailboxes.map((m) => m?.email) : []),
+    ]
+      .map(normalizeAccountEmail)
+      .filter(Boolean)
+  );
+
+  if (knownIdentifiers.has(sub)) {
+    return true;
+  }
+
+  // For legacy saved accounts without userId/mailboxes, reject if sub clearly belongs to another saved account.
+  const belongsToOtherAccount = (allAccounts || []).some((other) => {
+    const otherUser = other?.userData || other;
+    if (!otherUser) return false;
+    const otherEmail = normalizeAccountEmail(otherUser.email);
+    const otherUsername = normalizeAccountEmail(otherUser.username);
+    const isSame =
+      (userData.email && otherEmail === normalizeAccountEmail(userData.email)) ||
+      (userData.username && otherUsername === normalizeAccountEmail(userData.username));
+    if (isSame) return false;
+    return otherEmail === sub || otherUsername === sub;
+  });
+
+  return !belongsToOtherAccount;
+};
+
+export const isCancelledError = (err) => {
+  if (!err) return false;
+  return (
+    axios.isCancel(err) ||
+    err.code === 'ERR_CANCELED' ||
+    err.name === 'CanceledError' ||
+    err.name === 'AbortError'
+  );
+};
+
+export const isTransientNetworkOrServerError = (err) => {
+  if (!err || isCancelledError(err)) return false;
+  if (!err.response) return true;
+  const status = err.response.status;
+  if (status >= 500) return true;
+  if (err.response?.data?.data === 'REFRESH_TEMPORARY_ERROR') return true;
+  return false;
+};
+
+export const isGenuineAuthFailure = (err) => {
+  if (!err || isCancelledError(err)) return false;
+  if (err.isSessionExpired) return true;
+  const status = err.response?.status;
+  return status === 401 || status === 403;
+};
+
+export const getSafeErrorMessage = (err, fallback = 'Something went wrong. Please try again.') => {
+  if (!err) return fallback;
+  if (err.response?.data?.message) return err.response.data.message;
+  if (err.message && !/bearer\s+[a-z0-9\-_.]+/i.test(err.message)) {
+    return err.message;
+  }
+  return fallback;
+};
+
+const safeDecodeUriComponent = (raw) => {
+  if (!raw || typeof raw !== 'string') return '';
+  let value = raw.trim();
+  try {
+    if (value.includes('%3A') || value.includes('%3a') || value.includes('%2F') || value.includes('%2f')) {
+      value = decodeURIComponent(value);
+    }
+  } catch {
+    // Keep raw value if malformed encoding
+  }
+  return value;
+};
+
+export const emptyOAuthParams = () => ({
+  clientId: '',
+  redirectUri: '',
+  state: '',
+  registrationMode: '',
+  codeChallenge: '',
+  codeChallengeMethod: '',
+  responseType: '',
+  scope: '',
+  nonce: '',
+});
+
+export const saveOAuthParamsToSession = (params, sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null) => {
+  if (!sessionStorageObj) return;
+  try {
+    if (params?.clientId) {
+      sessionStorageObj.setItem(STORAGE_KEYS.OAUTH_PARAMS, JSON.stringify(params));
+    } else {
+      sessionStorageObj.removeItem(STORAGE_KEYS.OAUTH_PARAMS);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+};
+
+export const clearOAuthParamsFromSession = (sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null) => {
+  if (!sessionStorageObj) return;
+  try {
+    sessionStorageObj.removeItem(STORAGE_KEYS.OAUTH_PARAMS);
+  } catch {
+    // Ignore
+  }
+};
+
+export const parseOAuthParams = (
+  search = typeof window !== 'undefined' ? window.location.search : '',
+  pathname = typeof window !== 'undefined' ? window.location.pathname : '/',
+  sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null
+) => {
+  const params = new URLSearchParams(search || '');
+  const cid = params.get('client_id') || params.get('clientId') || '';
+
+  if (cid) {
+    const parsed = {
+      clientId: cid.trim(),
+      redirectUri: safeDecodeUriComponent(
+        params.get('redirect_uri') || params.get('redirectUri') || params.get('redirect_url') || ''
+      ),
+      state: params.get('state') || '',
+      registrationMode: params.get('mode') || '',
+      codeChallenge: params.get('code_challenge') || '',
+      codeChallengeMethod: params.get('code_challenge_method') || '',
+      responseType: params.get('response_type') || '',
+      scope: params.get('scope') || '',
+      nonce: params.get('nonce') || '',
+    };
+    saveOAuthParamsToSession(parsed, sessionStorageObj);
+    return parsed;
+  }
+
+  if (LEGAL_PATHS.has(pathname) && sessionStorageObj) {
+    const saved = safeJsonParse(sessionStorageObj.getItem(STORAGE_KEYS.OAUTH_PARAMS), null);
+    if (saved?.clientId) return saved;
+  }
+
+  // On normal non-OAuth entry (e.g. `/` without client_id), clear any stale OAuth params
+  if (!LEGAL_PATHS.has(pathname)) {
+    clearOAuthParamsFromSession(sessionStorageObj);
+  }
+  return emptyOAuthParams();
+};
+
+export const buildOAuthSearchString = (oauthParams) => {
+  if (!oauthParams?.clientId) return '';
+  const sp = new URLSearchParams();
+  sp.set('client_id', oauthParams.clientId);
+  if (oauthParams.redirectUri) sp.set('redirect_uri', oauthParams.redirectUri);
+  if (oauthParams.state) sp.set('state', oauthParams.state);
+  if (oauthParams.registrationMode) sp.set('mode', oauthParams.registrationMode);
+  if (oauthParams.codeChallenge) sp.set('code_challenge', oauthParams.codeChallenge);
+  if (oauthParams.codeChallengeMethod) sp.set('code_challenge_method', oauthParams.codeChallengeMethod);
+  if (oauthParams.responseType) sp.set('response_type', oauthParams.responseType);
+  if (oauthParams.scope) sp.set('scope', oauthParams.scope);
+  if (oauthParams.nonce) sp.set('nonce', oauthParams.nonce);
+  const str = sp.toString();
+  return str ? `?${str}` : '';
+};
+
+export const buildAuthorizeRedirectUrl = (redirectUri, code, state) => {
+  try {
+    const url = new URL(redirectUri);
+    url.searchParams.set('code', code);
+    if (state !== undefined && state !== null && state !== '') {
+      url.searchParams.set('state', state);
+    }
+    return url.toString();
+  } catch {
+    const sep = redirectUri.includes('?') ? '&' : '?';
+    const statePart = state !== undefined && state !== null && state !== ''
+      ? `&state=${encodeURIComponent(state)}`
+      : '';
+    return `${redirectUri}${sep}code=${encodeURIComponent(code)}${statePart}`;
+  }
+};
+
+export const buildAccountTokenRedirectUrl = (redirectUri, token) => {
+  try {
+    const url = new URL(redirectUri);
+    url.searchParams.set('token', token);
+    return url.toString();
+  } catch {
+    const sep = redirectUri.includes('?') ? '&' : '?';
+    return `${redirectUri}${sep}token=${encodeURIComponent(token)}`;
+  }
+};
+
+const isSameAccountEntry = (entry, userData) => {
+  if (!entry?.userData || !userData) return false;
+  if (
+    entry.userData.userId !== undefined &&
+    entry.userData.userId !== null &&
+    userData.userId !== undefined &&
+    userData.userId !== null
+  ) {
+    return Number(entry.userData.userId) === Number(userData.userId);
+  }
+  const entryEmail = normalizeAccountEmail(entry.userData.email);
+  const targetEmail = normalizeAccountEmail(userData.email);
+  if (entryEmail && targetEmail) return entryEmail === targetEmail;
+  const entryUsername = normalizeAccountEmail(entry.userData.username);
+  const targetUsername = normalizeAccountEmail(userData.username);
+  return Boolean(entryUsername && targetUsername && entryUsername === targetUsername);
+};
+
+export const computeExpiryTimestamp = (token, expiresInSecondsOrMs) => {
+  const jwtExp = getJwtExpirationMs(token);
+  if (jwtExp) return jwtExp;
+  if (typeof expiresInSecondsOrMs === 'number' && expiresInSecondsOrMs > 0) {
+    // Backend returns seconds via jwtUtil.getExpirationSeconds (e.g. 3600) or ms in older docs (3600000)
+    const ms = expiresInSecondsOrMs > 100000 ? expiresInSecondsOrMs : expiresInSecondsOrMs * 1000;
+    return Date.now() + ms;
+  }
+  return null;
+};
+
+export const readStoredAccounts = (storage = typeof window !== 'undefined' ? window.localStorage : null) => {
+  if (!storage) return [];
+  const parsed = safeJsonParse(storage.getItem(STORAGE_KEYS.ACCOUNTS), []);
+  return Array.isArray(parsed) ? parsed : [];
+};
+
+export const upsertAccountInStorage = (
+  storage,
+  { token, refreshToken, userData, accessTokenExpiresIn, refreshTokenExpiresIn, setAsActive = true }
+) => {
+  if (!storage || !userData) return [];
+  const storedAccounts = readStoredAccounts(storage);
+  const existing = storedAccounts.find((acc) => isSameAccountEntry(acc, userData));
+
+  const resolvedRefreshToken = refreshToken || existing?.refreshToken || '';
+  const mergedUserData = {
+    ...(existing?.userData || {}),
+    ...userData,
+    isPrimary: userData.isPrimary || false,
+  };
+
+  const entry = {
+    token,
+    refreshToken: resolvedRefreshToken,
+    accessTokenExpiresAt: computeExpiryTimestamp(token, accessTokenExpiresIn),
+    refreshTokenExpiresAt: resolvedRefreshToken
+      ? computeExpiryTimestamp(resolvedRefreshToken, refreshTokenExpiresIn)
+      : null,
+    userData: mergedUserData,
+  };
+
+  const filtered = storedAccounts.filter((acc) => !isSameAccountEntry(acc, mergedUserData));
+  const updatedAccounts = [entry, ...filtered];
+
+  storage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(updatedAccounts));
+  if (setAsActive) {
+    storage.setItem(STORAGE_KEYS.ACCESS_TOKEN, token);
+    if (resolvedRefreshToken) {
+      storage.setItem(STORAGE_KEYS.REFRESH_TOKEN, resolvedRefreshToken);
+    } else {
+      storage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    }
+    storage.setItem(STORAGE_KEYS.USER_DATA, JSON.stringify(mergedUserData));
+  }
+  return updatedAccounts;
+};
+
+export const findStoredAccount = (storage, accountOrKey) => {
+  const accounts = readStoredAccounts(storage);
+  if (!accountOrKey) return null;
+  if (typeof accountOrKey === 'string') {
+    return accounts.find((acc) => getAccountKey(acc) === accountOrKey || normalizeAccountEmail(acc?.userData?.email) === normalizeAccountEmail(accountOrKey)) || null;
+  }
+  return accounts.find((acc) => isSameAccountEntry(acc, accountOrKey.userData || accountOrKey)) || null;
+};
+
+export const clearExpiredAccountInStorage = (storage, accountOrUser, { removeAccountEntry = false } = {}) => {
+  if (!storage) return [];
+  const storedAccounts = readStoredAccounts(storage);
+  const userData = accountOrUser?.userData || accountOrUser;
+
+  let updatedAccounts;
+  if (removeAccountEntry) {
+    updatedAccounts = storedAccounts.filter((acc) => !isSameAccountEntry(acc, userData));
+  } else {
+    updatedAccounts = storedAccounts.map((acc) =>
+      isSameAccountEntry(acc, userData)
+        ? { ...acc, token: '', refreshToken: '', accessTokenExpiresAt: null, refreshTokenExpiresAt: null }
+        : acc
+    );
+  }
+  storage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(updatedAccounts));
+
+  const activeUser = safeJsonParse(storage.getItem(STORAGE_KEYS.USER_DATA), null);
+  const activeToken = storage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+  if (
+    (activeUser && isSameAccountEntry({ userData: activeUser }, userData)) ||
+    (accountOrUser?.token && activeToken === accountOrUser.token)
+  ) {
+    storage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
+    storage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    storage.removeItem(STORAGE_KEYS.USER_DATA);
+  }
+
+  return updatedAccounts;
+};
+
+const composeAbortSignals = (signalA, signalB) => {
+  if (!signalA) return signalB;
+  if (!signalB) return signalA;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signalA, signalB]);
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signalA.aborted || signalB.aborted) {
+    controller.abort();
+    return controller.signal;
+  }
+  signalA.addEventListener('abort', onAbort, { once: true });
+  signalB.addEventListener('abort', onAbort, { once: true });
+  return controller.signal;
+};
+
+export class SessionExpiredError extends Error {
+  constructor(message = 'Session expired. Please log in again.', status = 401) {
+    super(message);
+    this.name = 'SessionExpiredError';
+    this.isSessionExpired = true;
+    this.status = status;
+  }
+}
+
+export function createAuthSessionManager({
+  axiosInstance = axios,
+  apiBase,
+  localStorageObj = typeof window !== 'undefined' ? window.localStorage : null,
+  sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null,
+  onSessionUpdated = null,
+  onSessionExpired = null,
+} = {}) {
+  let sessionEpoch = 1;
+  let abortController = new AbortController();
+  const refreshPromises = new Map();
+  let oauthAuthorizeInFlight = null;
+
+  let onSessionUpdatedCb = onSessionUpdated;
+  let onSessionExpiredCb = onSessionExpired;
+
+  const setCallbacks = (callbacks = {}) => {
+    if ('onSessionUpdated' in callbacks) onSessionUpdatedCb = callbacks.onSessionUpdated;
+    if ('onSessionExpired' in callbacks) onSessionExpiredCb = callbacks.onSessionExpired;
+  };
+
+  const getSessionEpoch = () => sessionEpoch;
+  const getAbortSignal = () => abortController.signal;
+
+  const cancelPendingRequests = (reason = 'Session switched or ended') => {
+    sessionEpoch += 1;
+    try {
+      abortController.abort(reason);
+    } catch {
+      // Ignore abort errors
+    }
+    abortController = new AbortController();
+    oauthAuthorizeInFlight = null;
+  };
+
+  const getActiveUserData = () => {
+    if (!localStorageObj) return null;
+    return safeJsonParse(localStorageObj.getItem(STORAGE_KEYS.USER_DATA), null);
+  };
+
+  const getActiveAccessToken = () => {
+    return localStorageObj ? localStorageObj.getItem(STORAGE_KEYS.ACCESS_TOKEN) || '' : '';
+  };
+
+  const getActiveRefreshToken = () => {
+    if (!localStorageObj) return '';
+    const direct = localStorageObj.getItem(STORAGE_KEYS.REFRESH_TOKEN);
+    if (direct) return direct;
+    const activeUser = getActiveUserData();
+    if (activeUser) {
+      const matched = findStoredAccount(localStorageObj, activeUser);
+      if (matched?.refreshToken) return matched.refreshToken;
+    }
+    return '';
+  };
+
+  const getActiveAccountKey = () => {
+    const activeUser = getActiveUserData();
+    const key = getAccountKey(activeUser);
+    if (key) return key;
+    const token = getActiveAccessToken();
+    const claims = parseJwtClaims(token);
+    if (claims?.userId !== undefined && claims?.userId !== null) return `id:${claims.userId}`;
+    if (claims?.sub) return `email:${normalizeAccountEmail(claims.sub)}`;
+    return '__active__';
+  };
+
+  const setActiveSessionStorage = ({ token, refreshToken, userData }) => {
+    if (!localStorageObj) return;
+    if (token) {
+      localStorageObj.setItem(STORAGE_KEYS.ACCESS_TOKEN, token);
+    } else {
+      localStorageObj.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
+    }
+    if (refreshToken) {
+      localStorageObj.setItem(STORAGE_KEYS.REFRESH_TOKEN, refreshToken);
+    } else {
+      localStorageObj.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    }
+    if (userData) {
+      localStorageObj.setItem(STORAGE_KEYS.USER_DATA, JSON.stringify(userData));
+    } else {
+      localStorageObj.removeItem(STORAGE_KEYS.USER_DATA);
+    }
+  };
+
+  const clearActiveSessionStorage = () => {
+    if (!localStorageObj) return;
+    localStorageObj.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
+    localStorageObj.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    localStorageObj.removeItem(STORAGE_KEYS.USER_DATA);
+  };
+
+  const resolveAccountCredentials = (accountKey) => {
+    const accounts = readStoredAccounts(localStorageObj);
+    const activeUser = getActiveUserData();
+    const activeKey = getAccountKey(activeUser);
+
+    if (!accountKey || accountKey === activeKey || accountKey === '__active__') {
+      const matched = activeUser ? findStoredAccount(localStorageObj, activeUser) : null;
+      return {
+        accountKey: activeKey || accountKey || '__active__',
+        token: getActiveAccessToken() || matched?.token || '',
+        refreshToken: getActiveRefreshToken() || matched?.refreshToken || '',
+        userData: matched?.userData || activeUser || null,
+        isActiveAccount: true,
+      };
+    }
+
+    const matched = findStoredAccount(localStorageObj, accountKey);
+    if (matched) {
+      return {
+        accountKey: getAccountKey(matched),
+        token: matched.token || '',
+        refreshToken: matched.refreshToken || '',
+        userData: matched.userData || null,
+        isActiveAccount: activeKey === getAccountKey(matched),
+      };
+    }
+
+    // Fallback when accountKey came from JWT claims without saved account list entry
+    const activeToken = getActiveAccessToken();
+    const activeClaims = parseJwtClaims(activeToken);
+    const activeClaimsKey = activeClaims?.userId != null
+      ? `id:${activeClaims.userId}`
+      : (activeClaims?.sub ? `email:${normalizeAccountEmail(activeClaims.sub)}` : '');
+    if (activeClaimsKey === accountKey) {
+      return {
+        accountKey,
+        token: activeToken,
+        refreshToken: getActiveRefreshToken(),
+        userData: activeUser,
+        isActiveAccount: true,
+      };
+    }
+
+    return {
+      accountKey,
+      token: '',
+      refreshToken: '',
+      userData: null,
+      isActiveAccount: false,
+      allAccounts: accounts,
+    };
+  };
+
+  const refreshAccountSession = async (
+    rawAccountKey,
+    { refreshToken: explicitRefreshToken, userData: explicitUserData, failedToken = '', epoch = sessionEpoch } = {}
+  ) => {
+    const accountKey = rawAccountKey || getActiveAccountKey() || '__active__';
+
+    if (refreshPromises.has(accountKey)) {
+      return refreshPromises.get(accountKey);
+    }
+
+    const refreshTask = (async () => {
+      const resolved = resolveAccountCredentials(accountKey);
+      const userData = explicitUserData || resolved.userData;
+      const storedAccounts = readStoredAccounts(localStorageObj);
+
+      // Multi-tab resilience: if another tab already refreshed the token for this exact account, reuse it
+      if (
+        resolved.token &&
+        resolved.token !== failedToken &&
+        !isTokenExpiredOrExpiringSoon(resolved.token, 15000) &&
+        (!userData || doesTokenMatchAccount(resolved.token, userData, storedAccounts))
+      ) {
+        return {
+          accessToken: resolved.token,
+          refreshToken: resolved.refreshToken,
+          userData,
+          accountKey,
+          accounts: storedAccounts,
+        };
+      }
+
+      const refreshTokenToUse = explicitRefreshToken || resolved.refreshToken;
+      if (!refreshTokenToUse) {
+        throw new SessionExpiredError('Session expired. Please log in again.', 401);
+      }
+
+      if (isTokenStrictlyExpired(refreshTokenToUse)) {
+        clearExpiredAccountInStorage(localStorageObj, userData || { email: accountKey }, { removeAccountEntry: true });
+        throw new SessionExpiredError('Session expired. Please log in again.', 401);
+      }
+
+      try {
+        const res = await axiosInstance.post(
+          `${apiBase}/auth/refresh`,
+          { refreshToken: refreshTokenToUse },
+          {
+            _skipAuthInterceptor: true,
+            _sessionEpoch: epoch,
+            signal: abortController.signal,
+          }
+        );
+
+        if (epoch !== sessionEpoch) {
+          throw new axios.CanceledError('Account changed during token refresh');
+        }
+
+        const data = res?.data?.data;
+        if (!res?.data?.success || !data?.accessToken) {
+          throw new SessionExpiredError('Session expired. Please log in again.', 401);
+        }
+
+        const mergedUserData = {
+          ...(userData || {}),
+          userId: data.userId ?? userData?.userId,
+          email: data.email || userData?.email,
+          username: data.username || userData?.username,
+          firstName: data.firstName ?? userData?.firstName,
+          lastName: data.lastName ?? userData?.lastName,
+          accountType: data.accountType || userData?.accountType,
+          isPrimary: data.isPrimary ?? userData?.isPrimary ?? false,
+          role: data.role ?? userData?.role,
+          onboarded: data.onboarded ?? userData?.onboarded,
+          mailboxes: data.mailboxes ?? userData?.mailboxes,
+        };
+
+        if (userData && !doesTokenMatchAccount(data.accessToken, userData, storedAccounts)) {
+          throw new SessionExpiredError('Account identity mismatch during session refresh.', 403);
+        }
+
+        const nextRefreshToken = data.refreshToken || refreshTokenToUse;
+        const activeUser = getActiveUserData();
+        const shouldSetActive =
+          resolved.isActiveAccount ||
+          (activeUser && isSameAccountEntry({ userData: activeUser }, mergedUserData));
+
+        const updatedAccounts = upsertAccountInStorage(localStorageObj, {
+          token: data.accessToken,
+          refreshToken: nextRefreshToken,
+          userData: mergedUserData,
+          accessTokenExpiresIn: data.accessTokenExpiresIn,
+          refreshTokenExpiresIn: data.refreshTokenExpiresIn,
+          setAsActive: shouldSetActive,
+        });
+
+        if (typeof onSessionUpdatedCb === 'function') {
+          onSessionUpdatedCb({
+            accountKey: getAccountKey(mergedUserData) || accountKey,
+            accessToken: data.accessToken,
+            refreshToken: nextRefreshToken,
+            userData: mergedUserData,
+            accounts: updatedAccounts,
+            isActive: shouldSetActive,
+          });
+        }
+
+        return {
+          accessToken: data.accessToken,
+          refreshToken: nextRefreshToken,
+          userData: mergedUserData,
+          accountKey: getAccountKey(mergedUserData) || accountKey,
+          accounts: updatedAccounts,
+        };
+      } catch (err) {
+        if (isCancelledError(err)) {
+          throw err;
+        }
+        if (isTransientNetworkOrServerError(err)) {
+          err.isTransient = true;
+          throw err;
+        }
+        const status = err?.response?.status;
+        if (status === 401 || status === 403 || err?.isSessionExpired) {
+          const msg =
+            status === 403
+              ? err?.response?.data?.message || 'Account suspended or unauthorized.'
+              : 'Session expired. Please log in again.';
+          const targetUser = userData || (accountKey.startsWith('email:') ? { email: accountKey.slice(6) } : null);
+          if (targetUser) {
+            clearExpiredAccountInStorage(localStorageObj, targetUser, { removeAccountEntry: true });
+          }
+          throw new SessionExpiredError(msg, status || 401);
+        }
+        throw err;
+      }
+    })();
+
+    refreshPromises.set(accountKey, refreshTask);
+    try {
+      return await refreshTask;
+    } finally {
+      if (refreshPromises.get(accountKey) === refreshTask) {
+        refreshPromises.delete(accountKey);
+      }
+    }
+  };
+
+  const ensureValidAccessTokenForAccount = async (account, { forceRefresh = false } = {}) => {
+    if (!account) {
+      throw new SessionExpiredError('Please sign in to continue.', 401);
+    }
+
+    const userData = account.userData || account;
+    const accountKey = getAccountKey(userData) || '__active__';
+    const storedAccounts = readStoredAccounts(localStorageObj);
+    const latestAccount = findStoredAccount(localStorageObj, userData) || account;
+    const token = latestAccount.token || account.token || '';
+    const refreshToken = latestAccount.refreshToken || account.refreshToken || '';
+
+    if (token && !doesTokenMatchAccount(token, userData, storedAccounts)) {
+      throw new SessionExpiredError('Session token does not match the selected account. Please log in again.', 401);
+    }
+
+    if (!forceRefresh && token && !isTokenExpiredOrExpiringSoon(token, 30000)) {
+      return {
+        accessToken: token,
+        refreshToken,
+        userData: latestAccount.userData || userData,
+        accountKey,
+        accounts: storedAccounts,
+      };
+    }
+
+    if (!refreshToken) {
+      clearExpiredAccountInStorage(localStorageObj, userData, { removeAccountEntry: true });
+      throw new SessionExpiredError('Session expired. Please log in again.', 401);
+    }
+
+    return refreshAccountSession(accountKey, {
+      refreshToken,
+      userData: latestAccount.userData || userData,
+      failedToken: forceRefresh ? token : '',
+      epoch: sessionEpoch,
+    });
+  };
+
+  const authorizeOAuth = async ({ clientId, redirectUri, state, account, token, refreshToken, userData }) => {
+    if (!clientId || !redirectUri) {
+      throw new Error('Missing OAuth client_id or redirect_uri.');
+    }
+
+    if (oauthAuthorizeInFlight) {
+      return oauthAuthorizeInFlight;
+    }
+
+    const requestEpoch = sessionEpoch;
+
+    const runAuthorize = async () => {
+      const targetUser = userData || account?.userData;
+      const targetAccount = targetUser
+        ? {
+            token: token ?? account?.token ?? '',
+            refreshToken: refreshToken ?? account?.refreshToken ?? '',
+            userData: targetUser,
+          }
+        : null;
+
+      if (!targetAccount || (!targetAccount.token && !targetAccount.refreshToken)) {
+        throw new SessionExpiredError('Please sign in before authorizing.', 401);
+      }
+
+      const validSession = await ensureValidAccessTokenForAccount(targetAccount);
+      if (requestEpoch !== sessionEpoch) {
+        throw new axios.CanceledError('Account switched before authorization');
+      }
+
+      const storedAccounts = readStoredAccounts(localStorageObj);
+      if (!doesTokenMatchAccount(validSession.accessToken, validSession.userData, storedAccounts)) {
+        throw new SessionExpiredError('Token identity mismatch for selected account.', 401);
+      }
+
+      const authRes = await axiosInstance.post(
+        `${apiBase}/oauth/authorize`,
+        { clientId, redirectUri, state },
+        {
+          headers: { Authorization: `Bearer ${validSession.accessToken}` },
+          _accountKey: validSession.accountKey,
+          _expectedUserData: validSession.userData,
+          _sessionEpoch: requestEpoch,
+          _suppressSessionExpiredCallback: true,
+          signal: abortController.signal,
+        }
+      );
+
+      if (requestEpoch !== sessionEpoch) {
+        throw new axios.CanceledError('Account switched during authorization');
+      }
+
+      if (!authRes?.data?.success || !authRes?.data?.data?.code) {
+        throw new Error(authRes?.data?.message || 'SSO authorization failed');
+      }
+
+      const code = authRes.data.data.code;
+      const resolvedState = authRes.data.data.state ?? state;
+      return {
+        code,
+        state: resolvedState,
+        redirectUrl: buildAuthorizeRedirectUrl(redirectUri, code, resolvedState),
+        session: validSession,
+      };
+    };
+
+    oauthAuthorizeInFlight = runAuthorize();
+    try {
+      return await oauthAuthorizeInFlight;
+    } finally {
+      oauthAuthorizeInFlight = null;
+    }
+  };
+
+  const installInterceptors = () => {
+    const reqInterceptor = axiosInstance.interceptors.request.use(
+      async (config) => {
+        if (config._skipAuthInterceptor) {
+          return config;
+        }
+
+        const isPublic = isPublicAuthEndpoint(config.url);
+        if (isPublic) {
+          if (config.headers && !config._keepExplicitAuthHeader) {
+            delete config.headers.Authorization;
+            delete config.headers.authorization;
+          }
+          config._sessionEpoch = config._sessionEpoch ?? sessionEpoch;
+          config.signal = composeAbortSignals(config.signal, abortController.signal);
+          return config;
+        }
+
+        config._sessionEpoch = config._sessionEpoch ?? sessionEpoch;
+        config.signal = composeAbortSignals(config.signal, abortController.signal);
+
+        const accountKey = config._accountKey || getActiveAccountKey();
+        config._accountKey = accountKey;
+
+        const rawAuth = config.headers?.Authorization || config.headers?.authorization;
+        const bearerToken =
+          typeof rawAuth === 'string' && rawAuth.startsWith('Bearer ')
+            ? rawAuth.slice(7).trim()
+            : '';
+
+        if (
+          bearerToken &&
+          !isLogoutEndpoint(config.url) &&
+          !config._retry &&
+          !config._skipProactiveRefresh &&
+          isTokenExpiredOrExpiringSoon(bearerToken, 15000)
+        ) {
+          const resolved = resolveAccountCredentials(accountKey);
+          if (resolved.refreshToken) {
+            const refreshed = await refreshAccountSession(accountKey, {
+              refreshToken: resolved.refreshToken,
+              userData: config._expectedUserData || resolved.userData,
+              failedToken: bearerToken,
+              epoch: config._sessionEpoch,
+            });
+            config.headers = config.headers || {};
+            config.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+          }
+        }
+
+        return config;
+      },
+      (error) => Promise.reject(error)
+    );
+
+    const resInterceptor = axiosInstance.interceptors.response.use(
+      (response) => {
+        const reqEpoch = response?.config?._sessionEpoch;
+        if (reqEpoch !== undefined && reqEpoch !== sessionEpoch) {
+          return Promise.reject(new axios.CanceledError('Discarded response from previous account session'));
+        }
+        return response;
+      },
+      async (error) => {
+        const config = error?.config;
+
+        if (isCancelledError(error)) {
+          return Promise.reject(error);
+        }
+
+        if (config?._sessionEpoch !== undefined && config._sessionEpoch !== sessionEpoch) {
+          return Promise.reject(new axios.CanceledError('Discarded error from previous account session'));
+        }
+
+        if (!config || config._skipAuthInterceptor || isPublicAuthEndpoint(config.url) || isLogoutEndpoint(config.url)) {
+          return Promise.reject(error);
+        }
+
+        if (error.response?.status === 401) {
+          const accountKey = config._accountKey || getActiveAccountKey();
+
+          if (config._retry) {
+            if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
+              onSessionExpiredCb({ accountKey, error });
+            }
+            return Promise.reject(error);
+          }
+
+          config._retry = true;
+          const rawAuth = config.headers?.Authorization || config.headers?.authorization;
+          const sentToken =
+            typeof rawAuth === 'string' && rawAuth.startsWith('Bearer ')
+              ? rawAuth.slice(7).trim()
+              : '';
+
+          const resolved = resolveAccountCredentials(accountKey);
+
+          // Check if a newer valid token already exists in storage (e.g., refreshed by another tab)
+          if (
+            resolved.token &&
+            resolved.token !== sentToken &&
+            !isTokenExpiredOrExpiringSoon(resolved.token, 5000) &&
+            (!resolved.userData || doesTokenMatchAccount(resolved.token, resolved.userData, readStoredAccounts(localStorageObj)))
+          ) {
+            config.headers = config.headers || {};
+            config.headers.Authorization = `Bearer ${resolved.token}`;
+            return axiosInstance(config);
+          }
+
+          if (!resolved.refreshToken) {
+            const expiredErr = new SessionExpiredError('Session expired. Please log in again.', 401);
+            if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
+              onSessionExpiredCb({ accountKey, error: expiredErr });
+            }
+            return Promise.reject(expiredErr);
+          }
+
+          try {
+            const refreshed = await refreshAccountSession(accountKey, {
+              refreshToken: resolved.refreshToken,
+              userData: config._expectedUserData || resolved.userData,
+              failedToken: sentToken,
+              epoch: config._sessionEpoch,
+            });
+
+            if (config._sessionEpoch !== sessionEpoch) {
+              return Promise.reject(new axios.CanceledError('Account switched after token refresh'));
+            }
+
+            config.headers = config.headers || {};
+            config.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+            return axiosInstance(config);
+          } catch (refreshErr) {
+            if (isCancelledError(refreshErr)) {
+              return Promise.reject(refreshErr);
+            }
+            if (isTransientNetworkOrServerError(refreshErr) || refreshErr.isTransient) {
+              refreshErr.isTransient = true;
+              return Promise.reject(refreshErr);
+            }
+            if (isGenuineAuthFailure(refreshErr)) {
+              if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
+                onSessionExpiredCb({ accountKey, error: refreshErr });
+              }
+            }
+            return Promise.reject(refreshErr);
+          }
+        }
+
+        return Promise.reject(error);
+      }
+    );
+
+    return () => {
+      axiosInstance.interceptors.request.eject(reqInterceptor);
+      axiosInstance.interceptors.response.eject(resInterceptor);
+    };
+  };
+
+  return {
+    setCallbacks,
+    getSessionEpoch,
+    getAbortSignal,
+    cancelPendingRequests,
+    getActiveUserData,
+    getActiveAccessToken,
+    getActiveRefreshToken,
+    getActiveAccountKey,
+    setActiveSessionStorage,
+    clearActiveSessionStorage,
+    refreshAccountSession,
+    ensureValidAccessTokenForAccount,
+    authorizeOAuth,
+    installInterceptors,
+    getSessionStorage: () => sessionStorageObj,
+  };
+}

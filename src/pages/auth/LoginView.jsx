@@ -18,6 +18,8 @@ const LoginView = () => {
     setUseSavedAccount,
     handleCreateAccountClick,
     handleForgotPasswordClick,
+    handleUseAnotherAccount,
+    handleSwitchAccountSelection,
     showLegalPage,
     error,
     setError,
@@ -69,10 +71,14 @@ const LoginView = () => {
                   type="button"
                   className="switch-account-btn"
                   onClick={() => {
-                    if (setError) setError('');
-                    setUseSavedAccount(false);
-                    setFormData(prev => ({ ...prev, identifier: '', password: '' }));
-                    setView('login-email');
+                    if (handleUseAnotherAccount) {
+                      handleUseAnotherAccount();
+                    } else {
+                      if (setError) setError('');
+                      setUseSavedAccount(false);
+                      setFormData(prev => ({ ...prev, identifier: '', password: '' }));
+                      setView('login-email');
+                    }
                   }}
                 >
                   Use another account
@@ -82,9 +88,13 @@ const LoginView = () => {
                     type="button"
                     className="switch-account-btn"
                     onClick={() => {
-                      if (setError) setError('');
-                      setUseSavedAccount(false);
-                      setView('account-selection');
+                      if (handleSwitchAccountSelection) {
+                        handleSwitchAccountSelection();
+                      } else {
+                        if (setError) setError('');
+                        setUseSavedAccount(false);
+                        setView('account-selection');
+                      }
                     }}
                   >
                     Switch account

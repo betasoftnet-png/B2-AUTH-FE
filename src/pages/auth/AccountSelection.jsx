@@ -28,6 +28,7 @@ const AccountSelection = () => {
     handleLogin, handleLogout, loading, handleAddAccount, handleRemoveAccount,
     formData, setFormData, handleInputChange, passwordForm, setPasswordForm,
     handleSelectAccount, useSavedAccount, setUseSavedAccount, handleSwitchAccount,
+    handleUseAnotherAccount, handleSwitchAccountSelection,
     showAccountSwitcher, setShowAccountSwitcher, handleCreateAccountClick,
     handleGoToMailSignup, handleForgotInModal, handleVerifyLogin2fa,
     manualAuthData, setManualAuthData, handleVerifyOtp, timeLeft,
@@ -62,12 +63,17 @@ const AccountSelection = () => {
                 <img src={betaLogo} alt="b2auth" className="auth-logo" style={{ height: '48px', marginBottom: '16px' }} />
                 <h2 style={{ fontSize: '24px', fontWeight: 'bold', marginBottom: '8px' }}>Choose an account</h2>
                 <p style={{ fontSize: '14px', color: '#64748b' }}>to continue to {clientId ? clientId.replace(/-/g, ' ') : 'B2Auth'}</p>
+                {error && (
+                  <div className="b2auth-inline-error" role="alert" style={{ textAlign: 'center' }}>
+                    {error}
+                  </div>
+                )}
               </header>
 
               <div className="account-list-premium">
                 {accounts.map((acc, index) => (
-                  <div key={index} className="account-item-card">
-                    <div className="account-clickable" onClick={() => handleSelectAccount(acc)}>
+                  <div key={acc.userData?.email || index} className="account-item-card" style={{ opacity: loading ? 0.7 : 1, pointerEvents: loading ? 'none' : 'auto' }}>
+                    <div className="account-clickable" onClick={() => !loading && handleSelectAccount(acc)}>
                       <div className="account-avatar">
                         {acc.userData.firstName?.[0]}
                       </div>
@@ -77,11 +83,17 @@ const AccountSelection = () => {
                         {accessToken === acc.token && <span className="signed-in-tag">Signed in</span>}
                       </div>
                     </div>
-                    <button className="remove-account-btn" title="Remove account" onClick={(e) => {
+                    <button className="remove-account-btn" title="Remove account" disabled={loading} onClick={(e) => {
                       e.stopPropagation();
                       const updated = accounts.filter(a => a.userData.email !== acc.userData.email);
                       setAccounts(updated);
                       localStorage.setItem('bnx_accounts', JSON.stringify(updated));
+                      if (accessToken && accessToken === acc.token) {
+                        localStorage.removeItem('bnx_accessToken');
+                        localStorage.removeItem('bnx_refreshToken');
+                        localStorage.removeItem('bnx_userData');
+                        setAccessToken('');
+                      }
                     }}>
                       <Trash2 size={14} />
                     </button>
@@ -90,15 +102,8 @@ const AccountSelection = () => {
 
                 <button
                   className="add-account-action"
-                  onClick={() => {
-                    localStorage.removeItem('bnx_accessToken');
-                    localStorage.removeItem('bnx_userData');
-                    setAccessToken(null);
-                    setFormData(prev => ({ ...prev, identifier: '', password: '' }));
-                    setUseSavedAccount(false);
-                    setError('');
-                    setView('login-email');
-                  }}
+                  disabled={loading}
+                  onClick={handleUseAnotherAccount}
                 >
                   <div className="add-icon-circle"><Plus size={18} /></div>
                   <span>Use another account</span>
