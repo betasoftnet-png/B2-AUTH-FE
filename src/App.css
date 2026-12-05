@@ -6074,6 +6074,69 @@ body {
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
 }
 
+.account-settings-input-box.has-error {
+  border-color: #ef4444;
+  background: #fef2f2;
+}
+
+.account-settings-input-box.has-error:focus-within {
+  border-color: #dc2626;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14);
+}
+
+.recovery-country-select {
+  border: none;
+  border-right: 1px solid #cbd5e1;
+  background: transparent;
+  outline: none;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #0f172a;
+  font-family: inherit;
+  padding-right: 8px;
+  height: 28px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.recovery-country-select:disabled {
+  cursor: default;
+  color: #0f172a;
+  opacity: 1;
+}
+
+.account-settings-field-error {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #dc2626;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.account-settings-feedback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.account-settings-feedback.success {
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #047857;
+}
+
+.account-settings-feedback.error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #dc2626;
+}
+
 .account-settings-input-box .field-icon {
   color: #64748b;
   flex-shrink: 0;

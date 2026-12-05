@@ -74,6 +74,7 @@ import {
   saveOAuthParamsToSession,
   upsertAccountInStorage,
 } from './services/authSession';
+import { validateRecoveryForm } from './services/recoveryValidation';
 import {
   fetchForgotPasswordOptions,
   formatRecoveryError,
@@ -1281,19 +1282,60 @@ function App() {
     }
   };
 
-  const handleUpdateRecovery = async (e) => {
-    e.preventDefault();
+  const handleUpdateRecovery = async (e, draftPayload = null) => {
+    if (e && typeof e.preventDefault === 'function') {
+      e.preventDefault();
+    }
+
+    const candidateEmail = draftPayload ? (draftPayload.recoveryEmail ?? '') : (recoveryInfo.recoveryEmail ?? '');
+    const candidatePhone = draftPayload ? (draftPayload.phoneNumber ?? '') : (recoveryInfo.phoneNumber ?? '');
+    const candidateCountryCode = draftPayload?.countryCode || 'IN';
+
+    const currentAccountEmails = [
+      profileData?.email,
+      ...(Array.isArray(userEmails) ? userEmails.map((item) => item?.emailAddress || item?.email) : []),
+    ].filter(Boolean);
+
+    const validation = validateRecoveryForm({
+      recoveryEmail: candidateEmail,
+      phoneNumber: candidatePhone,
+      countryCode: candidateCountryCode,
+      currentAccountEmails,
+    });
+
+    if (!validation.valid) {
+      return { success: false, errors: validation.errors };
+    }
+
+    const payload = {
+      recoveryEmail: validation.sanitized.recoveryEmail,
+      phoneNumber: validation.sanitized.phoneNumber,
+    };
+
     setLoading(true);
     try {
-      const res = await axios.patch(`${API_BASE}/users/recovery`, recoveryInfo, {
+      const res = await axios.patch(`${API_BASE}/users/recovery`, payload, {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
-      if (res.data.success) {
+      if (res.data?.success) {
+        setRecoveryInfo((prev) => ({
+          ...prev,
+          recoveryEmail: payload.recoveryEmail || prev.recoveryEmail,
+          phoneNumber: payload.phoneNumber || prev.phoneNumber,
+        }));
         setIsEditingRecovery(false);
-        fetchRecoveryInfo(accessToken);
+        await fetchRecoveryInfo(accessToken);
+        const successMsg = res.data?.message || 'Recovery information updated successfully.';
+        showAlert(successMsg, 'success');
+        return { success: true, message: successMsg };
       }
+      const errMsg = res.data?.message || 'Failed to update recovery info';
+      setError(errMsg);
+      return { success: false, serverError: errMsg };
     } catch (err) {
-      setError(err.response?.data?.message || 'Failed to update recovery info');
+      const errMsg = err.response?.data?.message || 'Failed to update recovery info';
+      setError(errMsg);
+      return { success: false, serverError: errMsg };
     } finally {
       setLoading(false);
     }
