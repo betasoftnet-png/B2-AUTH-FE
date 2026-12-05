@@ -80,6 +80,10 @@ import {
   syncPrimaryStatusInAccounts,
 } from './services/primaryAccounts';
 import {
+  dedupeAuthenticatorAccounts,
+  filterAuthenticatorAccountsForSession,
+} from './services/authenticatorAccounts';
+import {
   fetchForgotPasswordOptions,
   formatRecoveryError,
   normalizeRecoveryIdentifier,
@@ -222,7 +226,13 @@ function App() {
   const [isEditingRecovery, setIsEditingRecovery] = useState(false);
   const [profileData, setProfileData] = useState(null);
   const [settingsData, setSettingsData] = useState(null);
-  const [authenticatorAccounts, setAuthenticatorAccounts] = useState([]);
+  const [authenticatorAccountsState, setAuthenticatorAccountsState] = useState({
+    ownerToken: '',
+    ownerUserId: null,
+    items: [],
+  });
+  const authAccountsReqSeqRef = useRef(0);
+  const authAccountsInFlightRef = useRef({ token: '', promise: null });
   const [showAddAuthModal, setShowAddAuthModal] = useState(false);
   const [addAuthMode, setAddAuthMode] = useState('scan'); // 'scan' or 'manual'
   const [manualAuthData, setManualAuthData] = useState({ name: '', secret: '' });
@@ -369,7 +379,9 @@ function App() {
     setExternalSessions([]);
     setProfileData(null);
     setSettingsData(null);
-    setAuthenticatorAccounts([]);
+    authAccountsReqSeqRef.current += 1;
+    authAccountsInFlightRef.current = { token: '', promise: null };
+    setAuthenticatorAccountsState({ ownerToken: '', ownerUserId: null, items: [] });
     setRecoveryInfo({ recoveryEmail: '', phoneNumber: '' });
     setShow2faRecovery(false);
     setShowAccountSwitcher(false);
@@ -718,6 +730,7 @@ function App() {
             fetchSessions(latestToken);
             fetchExternalSessions(latestToken);
             fetchRecoveryInfo(latestToken);
+            fetchAuthenticatorAccounts(latestToken);
 
             if (profile.accountType === 'BUSINESS' && !profile.onboarded) {
               setView('signup-business-onboarding');
@@ -1062,20 +1075,68 @@ function App() {
     }
   };
 
-  const fetchAuthenticatorAccounts = async (token) => {
-    if (!token) return;
-    try {
-      const res = await axios.get(`${API_BASE}/users/2fa/accounts`, {
-        headers: { Authorization: `Bearer ${token}` }
+  const authenticatorAccounts = filterAuthenticatorAccountsForSession({
+    items: authenticatorAccountsState.items,
+    ownerToken: authenticatorAccountsState.ownerToken,
+    activeToken: accessToken,
+    ownerUserId: authenticatorAccountsState.ownerUserId,
+    activeUserId: profileData?.userId ?? profileData?.id ?? null,
+  });
+
+  const setAuthenticatorAccounts = (updater) => {
+    setAuthenticatorAccountsState((prev) => {
+      const activeUserId = profileData?.userId ?? profileData?.id ?? null;
+      const currentItems = filterAuthenticatorAccountsForSession({
+        items: prev.items,
+        ownerToken: prev.ownerToken,
+        activeToken: accessToken,
+        ownerUserId: prev.ownerUserId,
+        activeUserId,
       });
-      if (res.data.success) {
-        setAuthenticatorAccounts(res.data.data);
-      }
-    } catch (err) {
-      if (!isCancelledError(err)) {
-        console.error("Failed to fetch authenticator accounts", err?.response?.status || err?.message);
-      }
+      const nextItems = typeof updater === 'function' ? updater(currentItems) : updater;
+      return {
+        ownerToken: accessToken,
+        ownerUserId: activeUserId,
+        items: dedupeAuthenticatorAccounts(nextItems),
+      };
+    });
+  };
+
+  const fetchAuthenticatorAccounts = async (token, { force = false } = {}) => {
+    if (!token) return;
+    if (!force && authAccountsInFlightRef.current.token === token && authAccountsInFlightRef.current.promise) {
+      return authAccountsInFlightRef.current.promise;
     }
+
+    const reqSeq = ++authAccountsReqSeqRef.current;
+    const requestPromise = (async () => {
+      try {
+        const res = await axios.get(`${API_BASE}/users/2fa/accounts`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (reqSeq !== authAccountsReqSeqRef.current || !isTokenStillActive(token)) {
+          return;
+        }
+        if (res.data.success) {
+          setAuthenticatorAccountsState({
+            ownerToken: token,
+            ownerUserId: profileData?.userId ?? profileData?.id ?? null,
+            items: dedupeAuthenticatorAccounts(res.data.data),
+          });
+        }
+      } catch (err) {
+        if (!isCancelledError(err)) {
+          console.error("Failed to fetch authenticator accounts", err?.response?.status || err?.message);
+        }
+      } finally {
+        if (authAccountsInFlightRef.current.promise === requestPromise) {
+          authAccountsInFlightRef.current = { token: '', promise: null };
+        }
+      }
+    })();
+
+    authAccountsInFlightRef.current = { token, promise: requestPromise };
+    return requestPromise;
   };
 
   const handleDeleteAuthenticatorAccount = async (id) => {
@@ -1089,7 +1150,7 @@ function App() {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       if (res.data.success) {
-        fetchAuthenticatorAccounts(accessToken);
+        await fetchAuthenticatorAccounts(accessToken, { force: true });
         showAlert("Authenticator account deleted successfully");
       }
     } catch (err) {
@@ -1129,7 +1190,7 @@ function App() {
       });
       if (res.data.success) {
         setShowAddAuthModal(false);
-        fetchAuthenticatorAccounts(accessToken);
+        await fetchAuthenticatorAccounts(accessToken, { force: true });
         setManualAuthData({ name: '', secret: '' });
       }
     } catch (err) {
@@ -1240,37 +1301,11 @@ function App() {
     setProfileData(prev => prev ? ({ ...prev, twoFactorEnabled: true }) : { twoFactorEnabled: true });
     setSettingsData(prev => prev ? ({ ...prev, twoFactorEnabled: true }) : { twoFactorEnabled: true });
 
-    // Sync Cloud Authenticator accounts list
-    const userEmail = profileData?.email || formData?.identifier || 'User';
-    const accountName = `BNX Auth (${userEmail})`;
-    setAuthenticatorAccounts(prev => {
-      const list = prev || [];
-      if (list.some(a => a.accountName === accountName || a.secretKey === cleanSecret)) {
-        return list;
-      }
-      return [
-        ...list,
-        {
-          id: Date.now().toString(),
-          accountName: accountName,
-          secretKey: cleanSecret
-        }
-      ];
-    });
-
-    try {
-      await axios.post(`${API_BASE}/users/2fa/accounts`, {
-        name: accountName,
-        secret: cleanSecret
-      }, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
-      if (accessToken) {
-        fetchAuthenticatorAccounts(accessToken);
-        fetchFullProfile(accessToken);
-      }
-    } catch (accErr) {
-      console.warn("Backend add auth account notice:", accErr);
+    // Backend POST /users/2fa/verify already creates/syncs the "BNX Auth (<email>)" registration;
+    // fetch the authoritative list once instead of calling POST /users/2fa/accounts a second time.
+    if (accessToken) {
+      await fetchAuthenticatorAccounts(accessToken, { force: true });
+      fetchFullProfile(accessToken);
     }
 
     showAlert("2-Step Verification has been enabled successfully.");
@@ -1529,6 +1564,7 @@ function App() {
       fetchSessions(token);
       fetchExternalSessions(token);
       fetchRecoveryInfo(token);
+      fetchAuthenticatorAccounts(token);
 
       if (authData.accountType === 'BUSINESS' && !authData.onboarded) {
         setView('signup-business-onboarding');

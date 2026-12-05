@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
+import { dedupeAuthenticatorAccounts } from '../../services/authenticatorAccounts';
 import axios from 'axios';
 import {
   fetchForgotPasswordOptions,
@@ -482,6 +483,18 @@ const SecurityTab = () => {
   const [isVerifySuccess, setIsVerifySuccess] = useState(false);
   const totpInputRef = useRef(null);
 
+  const displayedAuthenticatorAccounts = React.useMemo(
+    () => dedupeAuthenticatorAccounts(authenticatorAccounts),
+    [authenticatorAccounts]
+  );
+
+  useEffect(() => {
+    if (accessToken && fetchAuthenticatorAccounts) {
+      fetchAuthenticatorAccounts(accessToken);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accessToken]);
+
   useEffect(() => {
     if (showSetup2FAModal) {
       setCopiedSecret(false);
@@ -725,9 +738,9 @@ const SecurityTab = () => {
                       </button>
                     </div>
                     <div className="identity-container">
-                      {authenticatorAccounts.length > 0 ? (
-                        authenticatorAccounts.map(acc => (
-                          <div key={acc.id} className="identity-row auth-row">
+                      {displayedAuthenticatorAccounts.length > 0 ? (
+                        displayedAuthenticatorAccounts.map((acc, idx) => (
+                          <div key={String(acc.id ?? `${acc.accountName || acc.name || 'auth'}-${idx}`)} className="identity-row auth-row">
                             <div className="identity-leading">
                               <div className="identity-icon-box security-icon-box-blue"><Smartphone size={18} /></div>
                             </div>
