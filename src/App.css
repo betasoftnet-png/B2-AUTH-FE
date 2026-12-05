@@ -4889,6 +4889,16 @@ body {
   height: 100%;
 }
 
+.security-section.security-section-top.cloud-authenticator-section {
+  align-self: start;
+  height: auto;
+}
+
+.security-section .identity-container.cloud-authenticator-container {
+  flex: 0 0 auto;
+  height: auto;
+}
+
 .security-section .identity-group-title {
   display: flex;
   align-items: center;

@@ -737,14 +737,14 @@ const SecurityTab = () => {
                   </div>
 
                   {/* Cloud Authenticator Section */}
-                  <div className="security-section security-section-top">
+                  <div className="security-section security-section-top cloud-authenticator-section">
                     <div className="header-with-flex">
                       <h3 className="identity-group-title"><Smartphone size={14} /> CLOUD AUTHENTICATOR</h3>
                       <button className="btn-dashboard-primary" onClick={() => setShowAddAuthModal(true)}>
                         <Plus size={15} /> Add account
                       </button>
                     </div>
-                    <div className="identity-container">
+                    <div className="identity-container cloud-authenticator-container">
                       {displayedAuthenticatorAccounts.length > 0 ? (
                         displayedAuthenticatorAccounts.map((acc, idx) => (
                           <div key={String(acc.key ?? acc.id ?? `${acc.accountName || acc.name || 'auth'}-${idx}`)} className="identity-row auth-row">
