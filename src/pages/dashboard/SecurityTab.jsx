@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
-import { dedupeAuthenticatorAccounts } from '../../services/authenticatorAccounts';
+import { mergeAuthenticatorAccountsForDisplay } from '../../services/authenticatorAccounts';
 import axios from 'axios';
 import {
   fetchForgotPasswordOptions,
@@ -479,12 +479,15 @@ const SecurityTab = () => {
 
   const [sessionToRevoke, setSessionToRevoke] = useState(null);
   const [isRevokingAccess, setIsRevokingAccess] = useState(false);
+  const [authGroupToDelete, setAuthGroupToDelete] = useState(null);
+  const [selectedAuthRegistrationId, setSelectedAuthRegistrationId] = useState('');
+  const [isDeletingAuthRegistration, setIsDeletingAuthRegistration] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [isVerifySuccess, setIsVerifySuccess] = useState(false);
   const totpInputRef = useRef(null);
 
   const displayedAuthenticatorAccounts = React.useMemo(
-    () => dedupeAuthenticatorAccounts(authenticatorAccounts),
+    () => mergeAuthenticatorAccountsForDisplay(authenticatorAccounts),
     [authenticatorAccounts]
   );
 
@@ -534,10 +537,14 @@ const SecurityTab = () => {
       if (e.key === 'Escape' && sessionToRevoke && !isRevokingAccess) {
         setSessionToRevoke(null);
       }
+      if (e.key === 'Escape' && authGroupToDelete && !isDeletingAuthRegistration) {
+        setAuthGroupToDelete(null);
+        setSelectedAuthRegistrationId('');
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [sessionToRevoke, isRevokingAccess]);
+  }, [sessionToRevoke, isRevokingAccess, authGroupToDelete, isDeletingAuthRegistration]);
 
   const [localForgotStep, setLocalForgotStep] = useState('none'); // 'none', 'options', 'otp', 'reset'
   const [localRecoveryOptions, setLocalRecoveryOptions] = useState({});
@@ -740,7 +747,7 @@ const SecurityTab = () => {
                     <div className="identity-container">
                       {displayedAuthenticatorAccounts.length > 0 ? (
                         displayedAuthenticatorAccounts.map((acc, idx) => (
-                          <div key={String(acc.id ?? `${acc.accountName || acc.name || 'auth'}-${idx}`)} className="identity-row auth-row">
+                          <div key={String(acc.key ?? acc.id ?? `${acc.accountName || acc.name || 'auth'}-${idx}`)} className="identity-row auth-row">
                             <div className="identity-leading">
                               <div className="identity-icon-box security-icon-box-blue"><Smartphone size={18} /></div>
                             </div>
@@ -755,7 +762,17 @@ const SecurityTab = () => {
                               </div>
                             </div>
                             <div className="identity-trailing">
-                              <button className="btn-dashboard-danger" onClick={() => handleDeleteAuthenticatorAccount(acc.id)}>
+                              <button
+                                className="btn-dashboard-danger"
+                                onClick={() => {
+                                  if (Array.isArray(acc.registrations) && acc.registrations.length > 1) {
+                                    setAuthGroupToDelete(acc);
+                                    setSelectedAuthRegistrationId('');
+                                    return;
+                                  }
+                                  handleDeleteAuthenticatorAccount(acc.id);
+                                }}
+                              >
                                 <Trash2 size={14} /> Delete
                               </button>
                             </div>
@@ -944,6 +961,102 @@ const SecurityTab = () => {
                               <span>Remove access</span>
                             </>
                           )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Explicit Authenticator Registration Selection Modal (when multiple registrations share an email) */}
+                {authGroupToDelete && (
+                  <div
+                    className="remove-access-modal-overlay"
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget && !isDeletingAuthRegistration) {
+                        setAuthGroupToDelete(null);
+                        setSelectedAuthRegistrationId('');
+                      }
+                    }}
+                  >
+                    <div
+                      className="remove-access-modal-card animate-scale-in"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="remove-access-icon-badge">
+                        <Trash2 size={24} />
+                      </div>
+
+                      <h3 className="remove-access-modal-title">Select registration to delete</h3>
+
+                      <p className="remove-access-modal-desc">
+                        Multiple authenticator registrations exist for{' '}
+                        <strong>{authGroupToDelete.normalizedEmail || authGroupToDelete.accountName}</strong>.
+                        Choose the specific registration you want to delete:
+                      </p>
+
+                      <div className="auth-registration-select-list">
+                        {(authGroupToDelete.registrations || []).map((reg, idx) => {
+                          const regId = String(reg.id ?? '');
+                          const isSelected = selectedAuthRegistrationId === regId;
+                          return (
+                            <label
+                              key={regId || `reg-${idx}`}
+                              className={`auth-registration-option${isSelected ? ' selected' : ''}`}
+                            >
+                              <input
+                                type="radio"
+                                name="auth-registration-delete"
+                                value={regId}
+                                checked={isSelected}
+                                onChange={() => setSelectedAuthRegistrationId(regId)}
+                                disabled={isDeletingAuthRegistration}
+                              />
+                              <div className="auth-registration-option-info">
+                                <span className="auth-registration-option-name">
+                                  {reg.accountName || reg.name || 'Cloud Authenticator'}
+                                </span>
+                                <span className="auth-registration-option-meta">
+                                  ID #{reg.id}
+                                  {reg.createdAt ? ` • Added ${new Date(reg.createdAt).toLocaleString()}` : ''}
+                                </span>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+
+                      <div className="remove-access-btn-group">
+                        <button
+                          type="button"
+                          className="btn-remove-access-cancel"
+                          onClick={() => {
+                            setAuthGroupToDelete(null);
+                            setSelectedAuthRegistrationId('');
+                          }}
+                          disabled={isDeletingAuthRegistration}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-remove-access-confirm"
+                          disabled={!selectedAuthRegistrationId || isDeletingAuthRegistration}
+                          onClick={async () => {
+                            if (!selectedAuthRegistrationId || isDeletingAuthRegistration) return;
+                            setIsDeletingAuthRegistration(true);
+                            try {
+                              const success = await handleDeleteAuthenticatorAccount(selectedAuthRegistrationId);
+                              if (success) {
+                                setAuthGroupToDelete(null);
+                                setSelectedAuthRegistrationId('');
+                              }
+                            } finally {
+                              setIsDeletingAuthRegistration(false);
+                            }
+                          }}
+                        >
+                          <Trash2 size={14} />
+                          <span>Delete</span>
                         </button>
                       </div>
                     </div>

@@ -1141,7 +1141,7 @@ function App() {
 
   const handleDeleteAuthenticatorAccount = async (id) => {
     if (!window.confirm("Are you sure you want to delete this authenticator account?")) {
-      return;
+      return false;
     }
     setLoading(true);
     setError('');
@@ -1152,9 +1152,12 @@ function App() {
       if (res.data.success) {
         await fetchAuthenticatorAccounts(accessToken, { force: true });
         showAlert("Authenticator account deleted successfully");
+        return true;
       }
+      return false;
     } catch (err) {
       setError(err.response?.data?.message || "Failed to delete authenticator account");
+      return false;
     } finally {
       setLoading(false);
     }
