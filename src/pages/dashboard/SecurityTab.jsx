@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
 import { mergeAuthenticatorAccountsForDisplay } from '../../services/authenticatorAccounts';
+import { filterActiveExternalSessions } from '../../services/externalSessions';
 import axios from 'axios';
 import {
   fetchForgotPasswordOptions,
@@ -499,6 +500,11 @@ const SecurityTab = () => {
     [authenticatorAccounts]
   );
 
+  const activeExternalSessions = React.useMemo(
+    () => filterActiveExternalSessions(externalSessions),
+    [externalSessions]
+  );
+
   useEffect(() => {
     if (accessToken && fetchAuthenticatorAccounts) {
       fetchAuthenticatorAccounts(accessToken);
@@ -931,7 +937,7 @@ const SecurityTab = () => {
                   <div className="security-section">
                     <h3 className="identity-group-title"><Globe size={14} /> THIRD-PARTY APPS WITH ACCOUNT ACCESS</h3>
                     <div className="identity-container scrollable-identity-container">
-                      {externalSessions.length > 0 ? externalSessions.map(session => {
+                      {activeExternalSessions.length > 0 ? activeExternalSessions.map(session => {
                         const device = parseUserAgent(session.userAgent);
                         const isBeta = session.appName?.toLowerCase().includes('beta');
                         return (
@@ -1030,6 +1036,7 @@ const SecurityTab = () => {
                               const success = await handleRevokeExternalSession(sessionToRevoke.id);
                               if (success !== false) {
                                 setSessionToRevoke(null);
+                                setTwoFactorFeedback('Application access revoked successfully.');
                               }
                             } finally {
                               setIsRevokingAccess(false);

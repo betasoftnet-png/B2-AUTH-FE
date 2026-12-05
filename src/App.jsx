@@ -88,6 +88,10 @@ import {
   disableTwoFactorRequest,
 } from './services/twoFactorDisable';
 import {
+  filterActiveExternalSessions,
+  removeRevokedExternalSessionFromList,
+} from './services/externalSessions';
+import {
   fetchForgotPasswordOptions,
   formatRecoveryError,
   normalizeRecoveryIdentifier,
@@ -239,6 +243,8 @@ function App() {
   const authAccountsInFlightRef = useRef({ token: '', promise: null });
   const disable2FAInFlightRef = useRef(false);
   const profileReqSeqRef = useRef(0);
+  const revokeExternalInFlightRef = useRef(new Set());
+  const externalSessionsReqSeqRef = useRef(0);
   const [showAddAuthModal, setShowAddAuthModal] = useState(false);
   const [addAuthMode, setAddAuthMode] = useState('scan'); // 'scan' or 'manual'
   const [manualAuthData, setManualAuthData] = useState({ name: '', secret: '' });
@@ -389,6 +395,8 @@ function App() {
     authAccountsInFlightRef.current = { token: '', promise: null };
     disable2FAInFlightRef.current = false;
     profileReqSeqRef.current += 1;
+    revokeExternalInFlightRef.current.clear();
+    externalSessionsReqSeqRef.current += 1;
     setAuthenticatorAccountsState({ ownerToken: '', ownerUserId: null, items: [] });
     setRecoveryInfo({ recoveryEmail: '', phoneNumber: '' });
     setShow2faRecovery(false);
@@ -900,12 +908,16 @@ function App() {
 
   const fetchExternalSessions = async (token) => {
     if (!token) return;
+    const reqSeq = ++externalSessionsReqSeqRef.current;
     try {
       const res = await axios.get(`${API_BASE}/auth/sessions/external`, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      if (reqSeq !== externalSessionsReqSeqRef.current || !isTokenStillActive(token)) {
+        return;
+      }
       if (res.data.success) {
-        setExternalSessions(res.data.data);
+        setExternalSessions(filterActiveExternalSessions(res.data.data));
       }
     } catch (err) {
       if (!isCancelledError(err)) {
@@ -931,21 +943,31 @@ function App() {
   };
 
   const handleRevokeExternalSession = async (sessionId) => {
+    const idKey = String(sessionId ?? '');
+    if (!idKey || revokeExternalInFlightRef.current.has(idKey)) {
+      return false;
+    }
+    revokeExternalInFlightRef.current.add(idKey);
     setLoading(true);
+    setError('');
     try {
       const res = await axios.delete(`${API_BASE}/auth/sessions/external/${sessionId}`, {
         headers: { Authorization: `Bearer ${accessToken}` }
       });
       if (res.data.success) {
-        fetchExternalSessions(accessToken);
+        externalSessionsReqSeqRef.current += 1;
+        setExternalSessions((prev) => removeRevokedExternalSessionFromList(prev, sessionId));
+        await fetchExternalSessions(accessToken);
         showAlert("Application access revoked successfully");
         return true;
       }
+      setError(res.data?.message || 'Failed to revoke application access');
       return false;
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to revoke application access');
       return false;
     } finally {
+      revokeExternalInFlightRef.current.delete(idKey);
       setLoading(false);
     }
   };
