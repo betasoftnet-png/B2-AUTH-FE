@@ -84,6 +84,10 @@ import {
   filterAuthenticatorAccountsForSession,
 } from './services/authenticatorAccounts';
 import {
+  buildDisableTwoFactorPayload,
+  disableTwoFactorRequest,
+} from './services/twoFactorDisable';
+import {
   fetchForgotPasswordOptions,
   formatRecoveryError,
   normalizeRecoveryIdentifier,
@@ -233,6 +237,8 @@ function App() {
   });
   const authAccountsReqSeqRef = useRef(0);
   const authAccountsInFlightRef = useRef({ token: '', promise: null });
+  const disable2FAInFlightRef = useRef(false);
+  const profileReqSeqRef = useRef(0);
   const [showAddAuthModal, setShowAddAuthModal] = useState(false);
   const [addAuthMode, setAddAuthMode] = useState('scan'); // 'scan' or 'manual'
   const [manualAuthData, setManualAuthData] = useState({ name: '', secret: '' });
@@ -381,6 +387,8 @@ function App() {
     setSettingsData(null);
     authAccountsReqSeqRef.current += 1;
     authAccountsInFlightRef.current = { token: '', promise: null };
+    disable2FAInFlightRef.current = false;
+    profileReqSeqRef.current += 1;
     setAuthenticatorAccountsState({ ownerToken: '', ownerUserId: null, items: [] });
     setRecoveryInfo({ recoveryEmail: '', phoneNumber: '' });
     setShow2faRecovery(false);
@@ -1316,24 +1324,51 @@ function App() {
     return true;
   };
 
-  const handleDisable2FA = async () => {
-    if (!window.confirm("Are you sure you want to disable 2-Step Verification? This will make your account less secure.")) {
-      return;
+  const handleDisable2FA = async (verificationInput = null) => {
+    if (disable2FAInFlightRef.current) {
+      return { success: false, inFlight: true };
     }
+    if (!accessToken) {
+      const msg = 'Session expired. Please log in again.';
+      setError(msg);
+      return { success: false, error: msg };
+    }
+
+    const validation = buildDisableTwoFactorPayload(verificationInput || {});
+    if (!validation.valid) {
+      return { success: false, error: validation.error };
+    }
+
+    disable2FAInFlightRef.current = true;
     setLoading(true);
+    setError('');
     try {
-      const res = await axios.post(`${API_BASE}/users/2fa/disable`, {}, {
-        headers: { Authorization: `Bearer ${accessToken}` }
+      const data = await disableTwoFactorRequest({
+        axiosInstance: axios,
+        apiBase: API_BASE,
+        accessToken,
+        payload: validation.payload,
       });
-      if (res.data.success) {
-        setProfileData(prev => prev ? ({ ...prev, twoFactorEnabled: false }) : prev);
-        setSettingsData(prev => prev ? ({ ...prev, twoFactorEnabled: false }) : prev);
-        fetchAuthenticatorAccounts(accessToken);
-        showAlert("2-Step Verification has been disabled.");
-      }
+
+      // Prevent any in-flight profile/settings request started before disable from restoring stale state
+      profileReqSeqRef.current += 1;
+      setProfileData(prev => prev ? ({ ...prev, twoFactorEnabled: false }) : { twoFactorEnabled: false });
+      setSettingsData(prev => prev ? ({ ...prev, twoFactorEnabled: false }) : { twoFactorEnabled: false });
+
+      await Promise.all([
+        fetchAuthenticatorAccounts(accessToken, { force: true }),
+        fetchFullProfile(accessToken),
+      ]);
+
+      const successMsg = data?.message || '2-Step Verification has been disabled.';
+      showAlert(successMsg);
+      return { success: true, message: successMsg };
     } catch (err) {
-      setError("Failed to disable 2-Step Verification");
+      const errMsg = err?.response?.data?.message || err?.message || 'Failed to disable 2-Step Verification';
+      setError(errMsg);
+      return { success: false, error: errMsg };
     } finally {
+      disable2FAInFlightRef.current = false;
       setLoading(false);
     }
   };
@@ -2602,6 +2637,7 @@ function App() {
 
   const fetchFullProfile = async (token) => {
     if (!token) return;
+    const reqSeq = ++profileReqSeqRef.current;
     setLoading(true);
     try {
       const [meRes, settingsRes, recoveryRes] = await Promise.all([
@@ -2610,7 +2646,11 @@ function App() {
         axios.get(`${API_BASE}/users/recovery`, { headers: { Authorization: `Bearer ${token}` } })
       ]);
 
-      if (meRes.data.success && isTokenStillActive(token)) {
+      if (reqSeq !== profileReqSeqRef.current || !isTokenStillActive(token)) {
+        return;
+      }
+
+      if (meRes.data.success) {
         const profile = meRes.data.data;
         setProfileData(profile);
         syncAuthenticatedAccountMetadata(token, { emails: userEmails, profile });

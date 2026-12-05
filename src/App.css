@@ -5239,6 +5239,26 @@ body {
   gap: 12px;
 }
 
+.status-indicator-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  line-height: 1.2;
+}
+
+.status-indicator-pill.on {
+  background: #ecfdf5;
+  color: #059669;
+  border: 1px solid #a7f3d0;
+}
+
+.status-indicator-pill.off {
+  background: #fef2f2;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+}
+
 .disable-btn {
   color: var(--danger) !important;
   font-weight: 600;

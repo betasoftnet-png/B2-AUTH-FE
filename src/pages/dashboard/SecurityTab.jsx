@@ -482,6 +482,14 @@ const SecurityTab = () => {
   const [authGroupToDelete, setAuthGroupToDelete] = useState(null);
   const [selectedAuthRegistrationId, setSelectedAuthRegistrationId] = useState('');
   const [isDeletingAuthRegistration, setIsDeletingAuthRegistration] = useState(false);
+  const [showDisable2FAModal, setShowDisable2FAModal] = useState(false);
+  const [disable2FAMethod, setDisable2FAMethod] = useState('password');
+  const [disable2FAPassword, setDisable2FAPassword] = useState('');
+  const [showDisablePassword, setShowDisablePassword] = useState(false);
+  const [disable2FACode, setDisable2FACode] = useState('');
+  const [disable2FAError, setDisable2FAError] = useState('');
+  const [isDisabling2FA, setIsDisabling2FA] = useState(false);
+  const [twoFactorFeedback, setTwoFactorFeedback] = useState('');
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [isVerifySuccess, setIsVerifySuccess] = useState(false);
   const totpInputRef = useRef(null);
@@ -541,10 +549,14 @@ const SecurityTab = () => {
         setAuthGroupToDelete(null);
         setSelectedAuthRegistrationId('');
       }
+      if (e.key === 'Escape' && showDisable2FAModal && !isDisabling2FA) {
+        setShowDisable2FAModal(false);
+        setDisable2FAError('');
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [sessionToRevoke, isRevokingAccess, authGroupToDelete, isDeletingAuthRegistration]);
+  }, [sessionToRevoke, isRevokingAccess, authGroupToDelete, isDeletingAuthRegistration, showDisable2FAModal, isDisabling2FA]);
 
   const [localForgotStep, setLocalForgotStep] = useState('none'); // 'none', 'options', 'otp', 'reset'
   const [localRecoveryOptions, setLocalRecoveryOptions] = useState({});
@@ -669,6 +681,52 @@ const SecurityTab = () => {
     setShowConfirmPassword(false);
   };
 
+  const openDisable2FAModal = () => {
+    setDisable2FAMethod('password');
+    setDisable2FAPassword('');
+    setDisable2FACode('');
+    setShowDisablePassword(false);
+    setDisable2FAError('');
+    setTwoFactorFeedback('');
+    if (setError) setError('');
+    setShowDisable2FAModal(true);
+  };
+
+  const closeDisable2FAModal = () => {
+    if (isDisabling2FA) return;
+    setShowDisable2FAModal(false);
+    setDisable2FAPassword('');
+    setDisable2FACode('');
+    setShowDisablePassword(false);
+    setDisable2FAError('');
+  };
+
+  const submitDisable2FA = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (isDisabling2FA) return;
+    setDisable2FAError('');
+    setIsDisabling2FA(true);
+    try {
+      const result = await handleDisable2FA({
+        method: disable2FAMethod,
+        password: disable2FAPassword,
+        code: disable2FACode,
+      });
+      if (result?.success) {
+        setShowDisable2FAModal(false);
+        setDisable2FAPassword('');
+        setDisable2FACode('');
+        setTwoFactorFeedback(result.message || '2-Step Verification has been disabled.');
+      } else if (result?.error) {
+        setDisable2FAError(result.error);
+      }
+    } finally {
+      setIsDisabling2FA(false);
+    }
+  };
+
+  const isTwoFactorEnabled = Boolean(profileData?.twoFactorEnabled || settingsData?.twoFactorEnabled);
+
   return (
     <>
       
@@ -683,6 +741,20 @@ const SecurityTab = () => {
                   <h2>Security Dashboard</h2>
                   <p>Settings and recommendations to help you keep your account secure.</p>
                 </header>
+
+                {error && !showSetup2FAModal && !showAddAuthModal && !showChangePasswordModal && !showDisable2FAModal && (
+                  <div className="b2auth-inline-error" role="alert" style={{ marginBottom: '16px' }}>
+                    <AlertCircle size={16} />
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                {twoFactorFeedback && (
+                  <div className="account-settings-feedback success" role="status" style={{ marginBottom: '16px' }}>
+                    <CheckCircle size={16} />
+                    <span>{twoFactorFeedback}</span>
+                  </div>
+                )}
 
                 <div className="security-grid">
                   {/* Signing in to B2Auth Section */}
@@ -712,24 +784,39 @@ const SecurityTab = () => {
                         <div className="identity-info">
                           <div className="identity-label">2-Step Verification</div>
                           <div className="identity-sub">
-                            <span className={`two-factor-status-label ${(profileData?.twoFactorEnabled || settingsData?.twoFactorEnabled) ? 'on' : 'off'}`}>
-                              {(profileData?.twoFactorEnabled || settingsData?.twoFactorEnabled) ? 'On' : 'Off'}
+                            <span className={`two-factor-status-label ${isTwoFactorEnabled ? 'on' : 'off'}`}>
+                              {isTwoFactorEnabled ? 'On' : 'Off'}
                             </span>
                           </div>
                         </div>
                         <div className="identity-trailing">
-                          {(profileData?.twoFactorEnabled || settingsData?.twoFactorEnabled) ? (
+                          {isTwoFactorEnabled ? (
                             <div className="status-with-action">
                               <div className="status-indicator-pill on">Enabled</div>
-                              <button className="btn-dashboard-danger" onClick={handleDisable2FA}>Disable</button>
+                              <button
+                                type="button"
+                                className="btn-dashboard-danger"
+                                onClick={openDisable2FAModal}
+                                disabled={loading || isDisabling2FA}
+                              >
+                                Disable
+                              </button>
                             </div>
                           ) : (
-                            <button
-                              className="btn-dashboard-primary"
-                              onClick={handleEnable2FA}
-                            >
-                              <ShieldCheck size={16} /> Enable
-                            </button>
+                            <div className="status-with-action">
+                              <div className="status-indicator-pill off">Disabled</div>
+                              <button
+                                type="button"
+                                className="btn-dashboard-primary"
+                                onClick={() => {
+                                  setTwoFactorFeedback('');
+                                  handleEnable2FA();
+                                }}
+                                disabled={loading}
+                              >
+                                <ShieldCheck size={16} /> Enable
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1059,6 +1146,159 @@ const SecurityTab = () => {
                           <span>Delete</span>
                         </button>
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Disable 2-Step Verification Re-Authentication Modal */}
+                {showDisable2FAModal && (
+                  <div
+                    className="auth-modal-overlay"
+                    onClick={(e) => {
+                      if (e.target === e.currentTarget) closeDisable2FAModal();
+                    }}
+                  >
+                    <div
+                      className="auth-modal-content animate-scale-in"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="auth-modal-header add-authenticator-header">
+                        <div className="auth-header-left">
+                          <div className="auth-header-shield-badge">
+                            <ShieldCheck size={20} className="auth-shield-icon" />
+                          </div>
+                          <div className="auth-header-text">
+                            <h3 className="auth-modal-title">Disable 2-Step Verification</h3>
+                            <p className="auth-modal-subtitle">Confirm your identity to disable 2-Step Verification.</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="auth-close-btn"
+                          onClick={closeDisable2FAModal}
+                          disabled={isDisabling2FA}
+                          aria-label="Close"
+                        >
+                          <X size={18} />
+                        </button>
+                      </div>
+
+                      <div className="auth-tab-switcher">
+                        <button
+                          type="button"
+                          className={`auth-tab-btn ${disable2FAMethod === 'password' ? 'active' : ''}`}
+                          onClick={() => {
+                            setDisable2FAMethod('password');
+                            setDisable2FAError('');
+                          }}
+                          disabled={isDisabling2FA}
+                        >
+                          <Lock size={16} />
+                          <span>Account Password</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`auth-tab-btn ${disable2FAMethod === 'code' ? 'active' : ''}`}
+                          onClick={() => {
+                            setDisable2FAMethod('code');
+                            setDisable2FAError('');
+                          }}
+                          disabled={isDisabling2FA}
+                        >
+                          <KeyRound size={16} />
+                          <span>Verification Code</span>
+                        </button>
+                      </div>
+
+                      <form className="auth-modal-body" onSubmit={submitDisable2FA} noValidate>
+                        <div className="manual-entry-card-wrapper">
+                          <div className="manual-form-body">
+                            {disable2FAMethod === 'password' ? (
+                              <div className="manual-input-group">
+                                <label htmlFor="disable-2fa-password">Account Password</label>
+                                <div className="input-with-icon">
+                                  <Lock size={18} className="input-icon" />
+                                  <input
+                                    id="disable-2fa-password"
+                                    type={showDisablePassword ? 'text' : 'password'}
+                                    placeholder="Enter your password"
+                                    value={disable2FAPassword}
+                                    onChange={(e) => {
+                                      setDisable2FAPassword(e.target.value);
+                                      if (disable2FAError) setDisable2FAError('');
+                                    }}
+                                    disabled={isDisabling2FA}
+                                    autoFocus
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowDisablePassword((prev) => !prev)}
+                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b', display: 'flex' }}
+                                    aria-label={showDisablePassword ? 'Hide password' : 'Show password'}
+                                  >
+                                    {showDisablePassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="manual-input-group">
+                                <label htmlFor="disable-2fa-code">Authenticator or Recovery Code</label>
+                                <div className="input-with-icon">
+                                  <KeyRound size={18} className="input-icon" />
+                                  <input
+                                    id="disable-2fa-code"
+                                    type="text"
+                                    placeholder="Enter 6-digit code or recovery code"
+                                    value={disable2FACode}
+                                    onChange={(e) => {
+                                      setDisable2FACode(e.target.value);
+                                      if (disable2FAError) setDisable2FAError('');
+                                    }}
+                                    disabled={isDisabling2FA}
+                                    autoComplete="one-time-code"
+                                    autoFocus
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {disable2FAError && (
+                              <div className="b2auth-inline-error" role="alert">
+                                <AlertCircle size={15} />
+                                <span>{disable2FAError}</span>
+                              </div>
+                            )}
+
+                            <div className="remove-access-btn-group" style={{ marginTop: '8px' }}>
+                              <button
+                                type="button"
+                                className="btn-remove-access-cancel"
+                                onClick={closeDisable2FAModal}
+                                disabled={isDisabling2FA}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                className="btn-remove-access-confirm"
+                                disabled={
+                                  isDisabling2FA ||
+                                  (disable2FAMethod === 'password' ? !disable2FAPassword.trim() : !disable2FACode.trim())
+                                }
+                              >
+                                {isDisabling2FA ? (
+                                  <>
+                                    <RefreshCw size={14} className="spin" />
+                                    <span>Disabling...</span>
+                                  </>
+                                ) : (
+                                  <span>Disable</span>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </form>
                     </div>
                   </div>
                 )}
