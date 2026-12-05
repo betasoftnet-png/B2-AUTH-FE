@@ -1,6 +1,7 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
+import { resolvePrimaryAccountsForUser } from '../../services/primaryAccounts';
 import {
   LayoutDashboard, Mail, ShieldCheck, Settings, Activity, LogOut,
   Smartphone, Monitor, Tablet, CheckCircle, AlertCircle, XCircle, Search, Building,
@@ -19,7 +20,7 @@ import {
 
 const EmailsTab = () => {
   const {
-    userEmails, loading, handleMakePrimary,
+    API_BASE, userEmails, emailsLoaded, emailsLoading, loading, handleMakePrimary,
     profileData, sessions, handleSignOutAll, expandedSessionId,
     setExpandedSessionId, handleRevokeSession, externalSessions,
     expandedExternalSessionId, setExpandedExternalSessionId, handleRevokeExternalSession,
@@ -38,6 +39,22 @@ const EmailsTab = () => {
     PasswordRequirements, handleProcessQR, onScanSuccess, onScanError,
     // Add any other destructured state from AppContext here,
     AuthenticatorCode, accessToken, accounts, businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, fetchAuthenticatorAccounts, fetchEmails, fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, fetchingSignupGstins, formData, gstData, handleAddAccount, handleBusinessTypeSelect, handleCreateAccountClick, handleCreateMailbox, handleEnable2FA, handleFileChange, handleFinalSignupSubmit, handleForgotInModal, handleForgotPasswordClick, handleForgotPasswordClickWithEmail, handleForgotPasswordIdentifierSubmit, handleGoToMailSignup, handleLogin, handleLogout, handleMailFormSubmit, handleOnboardingSubmit, handleProfileClick, handleRegisterProfile, handleResetPassword, handleSelectAccount, handleSendMobileOtp, handleSendOtp, handleSendParentOtp, handleSwitchAccount, handleVerificationCallback, handleVerifyGst, handleVerifyLogin2fa, handleVerifyMobileOtp, handleVerifyOtp, handleVerifyPan, handleVerifyParentOtp, leaveLegalPage, normalizeIdentifier, onboardingData, onboardingStep, panData, parentOtpSent, parseUserAgent, primaryBusinessData, primaryBusinessStep, recoveryOptions, redirectUri, registrationMode, resetSignupForm, saveAccount, selectedRecoveryMethod, setAccessToken, setAccounts, setAuthenticatorAccounts, setBusinessSignupType, setBusinessTypeData, setClientId, setCustomAlert, setDashboardTab, setExternalSessions, setFetchedGstins, setFetchingGstins, setFetchingSignupGstins, setFormData, setGstData, setLoading, setOnboardingData, setOnboardingStep, setPanData, setParentOtpSent, setPasswordForm, setPrimaryBusinessData, setPrimaryBusinessStep, setProfileData, setRecoveryInfo, setRecoveryOptions, setRedirectUri, setRegistrationMode, setSelectedRecoveryMethod, setSessions, setSettingsData, setSetup2FAData, setShowAccountSwitcher, setShowBusinessTypeModal, setSidebarCategory, setSignupFetchedGstins, setSignupType, setState, setSuccessMessage, setTempToken, setUseSavedAccount, setUserEmails, setUsernameSuggestions, setVerificationStatus, setVerifyPanResult, setView, setVkycUrl, settingsData, showAccountSwitcher, showAlert, showBusinessTypeModal, showGstModal, showLegalPage, showPanModal, sidebarCategory, signupFetchedGstins, signupType, successMessage, tempToken, useSavedAccount, usernameSuggestions, validatePassword, verificationStatus, verifyPanResult, view, vkycUrl, authLogo, cliksBusinessLogo, cliksLogo, bitToolLogo,} = useAppContext();
+
+  const [failedAvatarKeys, setFailedAvatarKeys] = React.useState({});
+
+  const primaryAccounts = React.useMemo(
+    () =>
+      resolvePrimaryAccountsForUser({
+        userEmails,
+        profileData,
+        accounts,
+        accessToken,
+        apiBase: API_BASE,
+      }),
+    [userEmails, profileData, accounts, accessToken, API_BASE]
+  );
+
+  const isPrimaryLoading = Boolean(emailsLoading || emailsLoaded === false);
 
   return (
     <>
@@ -252,42 +269,64 @@ const EmailsTab = () => {
           )}
 
           {/* Primary Accounts Section */}
-          {(sidebarCategory === 'ALL' ? accounts.some(a => a.userData.isPrimary) : sidebarCategory === 'PRIMARY') && (
+          {(sidebarCategory === 'ALL' ? primaryAccounts.length > 0 : sidebarCategory === 'PRIMARY') && (
             <div className="admin-identity-group">
               <div className="admin-group-title">
                 <CheckCircle size={15} />
                 <span>PRIMARY ACCOUNTS</span>
               </div>
               <div className="admin-accounts-list">
-                {accounts.filter(a => a.userData.isPrimary).length > 0 ? (
-                  accounts.filter(a => a.userData.isPrimary).map(account => {
-                    const isCurrent = account.token === accessToken;
+                {isPrimaryLoading && primaryAccounts.length === 0 ? (
+                  <div className="admin-empty-accounts">
+                    Loading primary accounts...
+                  </div>
+                ) : primaryAccounts.length > 0 ? (
+                  primaryAccounts.map(account => {
+                    const isSwitchable = !account.isCurrent && Boolean(account.switchTargetAccount);
+                    const showAvatarImage = Boolean(account.avatarUrl && !failedAvatarKeys[account.key]);
                     return (
                       <div
-                        key={account.userData.email}
-                        className={`admin-account-card ${isCurrent ? 'current-account' : ''}`}
-                        onClick={() => !isCurrent && handleSwitchAccount(account)}
+                        key={account.key}
+                        className={`admin-account-card ${account.isCurrent ? 'current-account' : ''}`}
+                        style={!account.isCurrent && !isSwitchable ? { cursor: 'default' } : undefined}
+                        onClick={() => isSwitchable && handleSwitchAccount(account.switchTargetAccount)}
                       >
                         <div className="admin-account-leading">
-                          <div className={`admin-account-avatar ${isCurrent ? 'purple' : 'blue'}`}>
-                            {account.userData.firstName?.[0] || account.userData.email[0].toUpperCase()}
+                          <div className={`admin-account-avatar ${account.isCurrent ? 'purple' : 'blue'}`}>
+                            {showAvatarImage ? (
+                              <img
+                                src={account.avatarUrl}
+                                alt={account.name}
+                                onError={() =>
+                                  setFailedAvatarKeys((prev) => ({ ...prev, [account.key]: true }))
+                                }
+                              />
+                            ) : (
+                              account.avatarInitial
+                            )}
                           </div>
                           <div className="admin-account-info">
                             <div className="admin-account-name-row">
-                              <span className="admin-account-name">
-                                {account.userData.firstName} {account.userData.lastName}
-                              </span>
-                              {isCurrent && <span className="admin-current-badge">CURRENT</span>}
-                              {account.userData.isPrimary && <span className="admin-primary-tag">Primary</span>}
+                              <span className="admin-account-name">{account.name}</span>
+                              {account.isCurrent && <span className="admin-current-badge">CURRENT</span>}
+                              {account.isPrimary && <span className="admin-primary-tag">Primary</span>}
                             </div>
-                            <div className="admin-account-email">{account.userData.email}</div>
+                            <div className="admin-account-meta-row">
+                              <span className="admin-account-email">{account.email}</span>
+                              <span className="admin-status-wrap">
+                                <span className={`admin-status-dot ${account.active ? 'active' : 'inactive'}`} />
+                                <span className="admin-status-text">{account.active ? 'Active' : 'Inactive'}</span>
+                              </span>
+                            </div>
                           </div>
                         </div>
-                        <div className="admin-account-trailing">
-                          <div className="admin-chevron-circle">
-                            <ChevronRight size={17} />
+                        {(account.isCurrent || isSwitchable) && (
+                          <div className="admin-account-trailing">
+                            <div className="admin-chevron-circle">
+                              <ChevronRight size={17} />
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     );
                   })

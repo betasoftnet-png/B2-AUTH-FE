@@ -76,6 +76,10 @@ import {
 } from './services/authSession';
 import { validateRecoveryForm } from './services/recoveryValidation';
 import {
+  resolvePrimaryStatusFromApi,
+  syncPrimaryStatusInAccounts,
+} from './services/primaryAccounts';
+import {
   fetchForgotPasswordOptions,
   formatRecoveryError,
   normalizeRecoveryIdentifier,
@@ -198,6 +202,8 @@ function App() {
   const [tempToken, setTempToken] = useState('');
   const [accessToken, setAccessToken] = useState(() => localStorage.getItem('bnx_accessToken') || '');
   const [userEmails, setUserEmails] = useState([]);
+  const [emailsLoaded, setEmailsLoaded] = useState(false);
+  const [emailsLoading, setEmailsLoading] = useState(false);
   const [recoveryOptions, setRecoveryOptions] = useState(null);
   const [selectedRecoveryMethod, setSelectedRecoveryMethod] = useState('');
   const [verificationStatus, setVerificationStatus] = useState(null);
@@ -357,6 +363,8 @@ function App() {
     setAccessToken('');
     setTempToken('');
     setUserEmails([]);
+    setEmailsLoaded(false);
+    setEmailsLoading(false);
     setSessions([]);
     setExternalSessions([]);
     setProfileData(null);
@@ -498,6 +506,42 @@ function App() {
     };
   }, []);
 
+  const isTokenStillActive = (token) => {
+    if (!token) return false;
+    const activeInManager = authManager.getActiveAccessToken();
+    const activeInStorage = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN) || '';
+    return activeInManager === token || activeInStorage === token;
+  };
+
+  const syncAuthenticatedAccountMetadata = (token, { emails = null, profile = null, authData = null } = {}) => {
+    if (token && !isTokenStillActive(token)) {
+      return;
+    }
+
+    const sourceProfile = profile || authData || null;
+    const emailsList = Array.isArray(emails) ? emails : userEmails;
+    const isPrimary = resolvePrimaryStatusFromApi(sourceProfile, emailsList);
+
+    setAccounts((prevAccounts) => {
+      const { accounts: nextAccounts, changed, updatedActiveUserData } = syncPrimaryStatusInAccounts(prevAccounts, {
+        userId: sourceProfile?.userId ?? sourceProfile?.id ?? null,
+        email: sourceProfile?.email || '',
+        isPrimary,
+        mailboxes: Array.isArray(sourceProfile?.mailboxes) ? sourceProfile.mailboxes : null,
+        profile: sourceProfile,
+      });
+
+      if (changed) {
+        localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(nextAccounts));
+        if (updatedActiveUserData && (!token || isTokenStillActive(token))) {
+          localStorage.setItem(STORAGE_KEYS.USER_DATA, JSON.stringify(updatedActiveUserData));
+        }
+      }
+
+      return nextAccounts;
+    });
+  };
+
   const saveAccount = (token, userData, refreshToken = '', tokenMeta = {}) => {
     const updatedAccounts = upsertAccountInStorage(localStorage, {
       token,
@@ -624,6 +668,7 @@ function App() {
         }
 
         setView('restoring');
+        setEmailsLoading(true);
         try {
           let activeToken = storedToken;
           if (isTokenExpiredOrExpiringSoon(storedToken, 15000)) {
@@ -653,14 +698,16 @@ function App() {
               _suppressSessionExpiredCallback: true,
             });
 
-            if (cancelled) return;
+            if (cancelled || !isTokenStillActive(latestToken)) return;
 
+            const fetchedEmailsList = res.data.success ? (res.data.data.emails || []) : [];
             setAccessToken(latestToken);
             if (res.data.success) {
-              setUserEmails(res.data.data.emails);
+              setUserEmails(fetchedEmailsList);
             }
             const profile = meRes.data.data;
             setProfileData(profile);
+            syncAuthenticatedAccountMetadata(latestToken, { emails: fetchedEmailsList, profile });
             setFormData(prev => ({
               ...prev,
               identifier: profile.email || profile.username || '',
@@ -692,6 +739,9 @@ function App() {
             // Do NOT log out users for temporary network or server errors
             const latestToken = authManager.getActiveAccessToken() || storedToken;
             setAccessToken(latestToken);
+            if (parsedUser) {
+              setProfileData(parsedUser);
+            }
             setFormData(prev => ({
               ...prev,
               identifier: parsedUser?.email || parsedUser?.username || '',
@@ -713,6 +763,11 @@ function App() {
           handleLogout({
             errorMessage: isProtectedRoute && isGenuineAuthFailure(err) ? 'Session expired. Please log in again.' : '',
           });
+        } finally {
+          if (!cancelled) {
+            setEmailsLoading(false);
+            setEmailsLoaded(true);
+          }
         }
       };
       validateAndRestore();
@@ -783,16 +838,25 @@ function App() {
   // API CALLS
   const fetchEmails = async (token) => {
     if (!token) return;
+    setEmailsLoading(true);
     try {
       const res = await axios.get(`${API_BASE}/emails/list`, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      if (!isTokenStillActive(token)) return;
       if (res.data.success) {
-        setUserEmails(res.data.data.emails);
+        const emailsList = res.data.data.emails || [];
+        setUserEmails(emailsList);
+        syncAuthenticatedAccountMetadata(token, { emails: emailsList, profile: profileData });
       }
     } catch (err) {
       if (!isCancelledError(err)) {
         console.error("Failed to fetch emails", err?.response?.status || err?.message);
+      }
+    } finally {
+      if (isTokenStillActive(token)) {
+        setEmailsLoading(false);
+        setEmailsLoaded(true);
       }
     }
   };
@@ -931,7 +995,11 @@ function App() {
       if (res.data.success) {
         setShowPanModal(false);
         showAlert("PAN verified successfully. Email is now primary.");
-        fetchEmails(accessToken);
+        await fetchEmails(accessToken);
+        setProfileData((prev) => (prev ? { ...prev, isPrimary: true } : prev));
+        syncAuthenticatedAccountMetadata(accessToken, {
+          profile: profileData ? { ...profileData, isPrimary: true } : { isPrimary: true },
+        });
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to verify PAN');
@@ -964,7 +1032,11 @@ function App() {
       if (res.data.success) {
         setShowGstModal(false);
         showAlert("GSTIN verified successfully. Email is now primary.");
-        fetchEmails(accessToken);
+        await fetchEmails(accessToken);
+        setProfileData((prev) => (prev ? { ...prev, isPrimary: true } : prev));
+        syncAuthenticatedAccountMetadata(accessToken, {
+          profile: profileData ? { ...profileData, isPrimary: true } : { isPrimary: true },
+        });
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to verify GSTIN');
@@ -1373,10 +1445,11 @@ function App() {
       firstName: authData.firstName,
       lastName: authData.lastName,
       accountType: authData.accountType,
-      isPrimary: authData.isPrimary || false,
+      isPrimary: resolvePrimaryStatusFromApi(authData, []),
       role: authData.role,
       onboarded: authData.onboarded,
       mailboxes: authData.mailboxes,
+      profilePictureUrl: authData.profilePictureUrl,
     };
 
     if (authData.email) {
@@ -1432,6 +1505,7 @@ function App() {
     }
 
     if (isB2AuthFlow || isRecoveryFallback) {
+      setProfileData(accountUserData);
       setFormData(prev => ({
         ...prev,
         identifier: authData.email || prev.identifier,
@@ -1439,6 +1513,19 @@ function App() {
         lastName: authData.lastName || '',
       }));
       fetchEmails(token);
+      axios
+        .get(`${API_BASE}/users/me`, {
+          headers: { Authorization: `Bearer ${token}` },
+          _suppressSessionExpiredCallback: true,
+        })
+        .then((meRes) => {
+          if (meRes.data?.success && isTokenStillActive(token)) {
+            const profile = meRes.data.data;
+            setProfileData(profile);
+            syncAuthenticatedAccountMetadata(token, { profile });
+          }
+        })
+        .catch(() => {});
       fetchSessions(token);
       fetchExternalSessions(token);
       fetchRecoveryInfo(token);
@@ -2484,7 +2571,11 @@ function App() {
         axios.get(`${API_BASE}/users/recovery`, { headers: { Authorization: `Bearer ${token}` } })
       ]);
 
-      if (meRes.data.success) setProfileData(meRes.data.data);
+      if (meRes.data.success && isTokenStillActive(token)) {
+        const profile = meRes.data.data;
+        setProfileData(profile);
+        syncAuthenticatedAccountMetadata(token, { emails: userEmails, profile });
+      }
       if (settingsRes.data.success) setSettingsData(settingsRes.data.data);
       if (recoveryRes.data.success) {
         setRecoveryInfo({
@@ -2667,8 +2758,8 @@ function App() {
 
 
   const contextValue = {
-    AuthenticatorCode, PasswordRequirements, accessToken, accounts, addAuthMode, authenticatorAccounts,
-    businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, error,
+    AuthenticatorCode, PasswordRequirements, API_BASE, accessToken, accounts, addAuthMode, authenticatorAccounts,
+    businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, emailsLoaded, emailsLoading, error,
     expandedExternalSessionId, expandedSessionId, externalSessions, fetchAuthenticatorAccounts, fetchEmails,
     fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, fetchedGstins,
     fetchingGstins, fetchingSignupGstins, formData, gstData, handleAddAccount, handleAddAuthenticatorAccount,
