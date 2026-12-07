@@ -9,6 +9,8 @@ export const STORAGE_KEYS = {
   OAUTH_PARAMS: 'bnx_oauth_flow',
 };
 
+export const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Please sign in again.';
+
 const PUBLIC_AUTH_PATH_PREFIXES = [
   '/auth/login',
   '/auth/refresh',
@@ -192,6 +194,35 @@ export const getSafeErrorMessage = (err, fallback = 'Something went wrong. Pleas
   return fallback;
 };
 
+export const isExplicitRevocationError = (err) => {
+  const errorCode = String(err?.response?.data?.errorCode || err?.response?.data?.error || '').trim().toUpperCase();
+  const message = String(err?.response?.data?.message || err?.message || '').trim().toLowerCase();
+  return errorCode === 'SESSION_REVOKED' || message.includes('revoked');
+};
+
+export const formatSessionExpiredMessage = (err, fallback = SESSION_EXPIRED_MESSAGE) => {
+  if (!err) return fallback;
+  const errorCode = String(err?.response?.data?.errorCode || err?.response?.data?.error || '').trim().toUpperCase();
+  const status = err?.response?.status;
+  if (isExplicitRevocationError(err) && err?.response?.data?.message) {
+    return err.response.data.message;
+  }
+  if (status === 403 && err?.response?.data?.message) {
+    return err.response.data.message;
+  }
+  if (
+    err?.isSessionExpired ||
+    status === 401 ||
+    errorCode === 'TOKEN_EXPIRED' ||
+    errorCode === 'TOKEN_INVALID' ||
+    errorCode === 'SESSION_INVALIDATED' ||
+    errorCode === 'REFRESH_TOKEN_INVALID'
+  ) {
+    return SESSION_EXPIRED_MESSAGE;
+  }
+  return getSafeErrorMessage(err, fallback);
+};
+
 const safeDecodeUriComponent = (raw) => {
   if (!raw || typeof raw !== 'string') return '';
   let value = raw.trim();
@@ -359,6 +390,52 @@ export const readStoredAccounts = (storage = typeof window !== 'undefined' ? win
   return Array.isArray(parsed) ? parsed : [];
 };
 
+export const hasValidOrRefreshableSession = (account) => {
+  if (!account) return false;
+  const token = account.token || '';
+  const refreshToken = account.refreshToken || '';
+  if (token && !isTokenStrictlyExpired(token)) {
+    return true;
+  }
+  if (refreshToken && !isTokenStrictlyExpired(refreshToken)) {
+    return true;
+  }
+  return false;
+};
+
+export const pruneExpiredSessionsInStorage = (storage = typeof window !== 'undefined' ? window.localStorage : null) => {
+  if (!storage) {
+    return { accounts: [], removedCount: 0, hadExpiredSession: false };
+  }
+
+  const storedAccounts = readStoredAccounts(storage);
+  const validAccounts = storedAccounts.filter(hasValidOrRefreshableSession);
+  const removedCount = storedAccounts.length - validAccounts.length;
+
+  const activeToken = storage.getItem(STORAGE_KEYS.ACCESS_TOKEN) || '';
+  const activeRefreshToken = storage.getItem(STORAGE_KEYS.REFRESH_TOKEN) || '';
+  const hasExpiredActive =
+    Boolean(activeToken) &&
+    isTokenStrictlyExpired(activeToken) &&
+    (!activeRefreshToken || isTokenStrictlyExpired(activeRefreshToken));
+
+  if (removedCount > 0) {
+    storage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(validAccounts));
+  }
+
+  if (hasExpiredActive || (storedAccounts.length > 0 && validAccounts.length === 0)) {
+    storage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
+    storage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
+    storage.removeItem(STORAGE_KEYS.USER_DATA);
+  }
+
+  return {
+    accounts: validAccounts,
+    removedCount,
+    hadExpiredSession: removedCount > 0 || hasExpiredActive,
+  };
+};
+
 export const upsertAccountInStorage = (
   storage,
   { token, refreshToken, userData, accessTokenExpiresIn, refreshTokenExpiresIn, setAsActive = true }
@@ -458,7 +535,7 @@ const composeAbortSignals = (signalA, signalB) => {
 };
 
 export class SessionExpiredError extends Error {
-  constructor(message = 'Session expired. Please log in again.', status = 401) {
+  constructor(message = SESSION_EXPIRED_MESSAGE, status = 401) {
     super(message);
     this.name = 'SessionExpiredError';
     this.isSessionExpired = true;
@@ -645,12 +722,15 @@ export function createAuthSessionManager({
 
       const refreshTokenToUse = explicitRefreshToken || resolved.refreshToken;
       if (!refreshTokenToUse) {
-        throw new SessionExpiredError('Session expired. Please log in again.', 401);
+        if (userData) {
+          clearExpiredAccountInStorage(localStorageObj, userData, { removeAccountEntry: true });
+        }
+        throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
       }
 
       if (isTokenStrictlyExpired(refreshTokenToUse)) {
         clearExpiredAccountInStorage(localStorageObj, userData || { email: accountKey }, { removeAccountEntry: true });
-        throw new SessionExpiredError('Session expired. Please log in again.', 401);
+        throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
       }
 
       try {
@@ -670,7 +750,7 @@ export function createAuthSessionManager({
 
         const data = res?.data?.data;
         if (!res?.data?.success || !data?.accessToken) {
-          throw new SessionExpiredError('Session expired. Please log in again.', 401);
+          throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
         }
 
         const mergedUserData = {
@@ -737,7 +817,7 @@ export function createAuthSessionManager({
           const msg =
             status === 403
               ? err?.response?.data?.message || 'Account suspended or unauthorized.'
-              : 'Session expired. Please log in again.';
+              : SESSION_EXPIRED_MESSAGE;
           const targetUser = userData || (accountKey.startsWith('email:') ? { email: accountKey.slice(6) } : null);
           if (targetUser) {
             clearExpiredAccountInStorage(localStorageObj, targetUser, { removeAccountEntry: true });
@@ -758,9 +838,76 @@ export function createAuthSessionManager({
     }
   };
 
-  const ensureValidAccessTokenForAccount = async (account, { forceRefresh = false } = {}) => {
+  const verifySessionWithBackend = async (session, { epoch = sessionEpoch } = {}) => {
+    const candidateUser = session?.userData || null;
+    const candidateKey = session?.accountKey || getAccountKey(candidateUser) || '__active__';
+    try {
+      const meRes = await axiosInstance.get(`${apiBase}/users/me`, {
+        headers: { Authorization: `Bearer ${session.accessToken}` },
+        _accountKey: candidateKey,
+        _expectedUserData: candidateUser,
+        _sessionEpoch: epoch,
+        _suppressSessionExpiredCallback: true,
+        signal: abortController.signal,
+      });
+
+      if (epoch !== sessionEpoch) {
+        throw new axios.CanceledError('Account changed during session validation');
+      }
+
+      if (!meRes?.data?.success) {
+        if (candidateUser) {
+          clearExpiredAccountInStorage(localStorageObj, candidateUser, { removeAccountEntry: true });
+        }
+        throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
+      }
+
+      const profile = meRes.data.data || {};
+      const mergedUser = candidateUser ? { ...candidateUser, ...profile } : profile;
+      const latestAccount = findStoredAccount(localStorageObj, mergedUser);
+      const latestToken =
+        latestAccount?.token ||
+        (getActiveAccessToken() && doesTokenMatchAccount(getActiveAccessToken(), mergedUser, readStoredAccounts(localStorageObj))
+          ? getActiveAccessToken()
+          : '') ||
+        session.accessToken;
+
+      if (!latestToken || isTokenStrictlyExpired(latestToken)) {
+        if (candidateUser) {
+          clearExpiredAccountInStorage(localStorageObj, candidateUser, { removeAccountEntry: true });
+        }
+        throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
+      }
+
+      return {
+        ...session,
+        accessToken: latestToken,
+        refreshToken: latestAccount?.refreshToken || session.refreshToken || '',
+        userData: mergedUser,
+        accountKey: getAccountKey(mergedUser) || candidateKey,
+        accounts: readStoredAccounts(localStorageObj),
+      };
+    } catch (err) {
+      if (isCancelledError(err)) {
+        throw err;
+      }
+      if (isTransientNetworkOrServerError(err) || err.isTransient) {
+        err.isTransient = true;
+        throw err;
+      }
+      if (isGenuineAuthFailure(err)) {
+        if (candidateUser) {
+          clearExpiredAccountInStorage(localStorageObj, candidateUser, { removeAccountEntry: true });
+        }
+        throw new SessionExpiredError(formatSessionExpiredMessage(err), err?.response?.status || 401);
+      }
+      throw err;
+    }
+  };
+
+  const ensureValidAccessTokenForAccount = async (account, { forceRefresh = false, verifyWithBackend = false } = {}) => {
     if (!account) {
-      throw new SessionExpiredError('Please sign in to continue.', 401);
+      throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
     }
 
     const userData = account.userData || account;
@@ -774,27 +921,31 @@ export function createAuthSessionManager({
       throw new SessionExpiredError('Session token does not match the selected account. Please log in again.', 401);
     }
 
+    let validSession;
     if (!forceRefresh && token && !isTokenExpiredOrExpiringSoon(token, 30000)) {
-      return {
+      validSession = {
         accessToken: token,
         refreshToken,
         userData: latestAccount.userData || userData,
         accountKey,
         accounts: storedAccounts,
       };
-    }
-
-    if (!refreshToken) {
+    } else if (!refreshToken) {
       clearExpiredAccountInStorage(localStorageObj, userData, { removeAccountEntry: true });
-      throw new SessionExpiredError('Session expired. Please log in again.', 401);
+      throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
+    } else {
+      validSession = await refreshAccountSession(accountKey, {
+        refreshToken,
+        userData: latestAccount.userData || userData,
+        failedToken: forceRefresh ? token : '',
+        epoch: sessionEpoch,
+      });
     }
 
-    return refreshAccountSession(accountKey, {
-      refreshToken,
-      userData: latestAccount.userData || userData,
-      failedToken: forceRefresh ? token : '',
-      epoch: sessionEpoch,
-    });
+    if (verifyWithBackend) {
+      return verifySessionWithBackend(validSession, { epoch: sessionEpoch });
+    }
+    return validSession;
   };
 
   const authorizeOAuth = async ({ clientId, redirectUri, state, account, token, refreshToken, userData }) => {
@@ -832,18 +983,34 @@ export function createAuthSessionManager({
         throw new SessionExpiredError('Token identity mismatch for selected account.', 401);
       }
 
-      const authRes = await axiosInstance.post(
-        `${apiBase}/oauth/authorize`,
-        { clientId, redirectUri, state },
-        {
-          headers: { Authorization: `Bearer ${validSession.accessToken}` },
-          _accountKey: validSession.accountKey,
-          _expectedUserData: validSession.userData,
-          _sessionEpoch: requestEpoch,
-          _suppressSessionExpiredCallback: true,
-          signal: abortController.signal,
+      let authRes;
+      try {
+        authRes = await axiosInstance.post(
+          `${apiBase}/oauth/authorize`,
+          { clientId, redirectUri, state },
+          {
+            headers: { Authorization: `Bearer ${validSession.accessToken}` },
+            _accountKey: validSession.accountKey,
+            _expectedUserData: validSession.userData,
+            _sessionEpoch: requestEpoch,
+            _suppressSessionExpiredCallback: true,
+            signal: abortController.signal,
+          }
+        );
+      } catch (authErr) {
+        if (!isCancelledError(authErr) && !isTransientNetworkOrServerError(authErr) && isGenuineAuthFailure(authErr)) {
+          clearExpiredAccountInStorage(localStorageObj, validSession.userData || targetUser, {
+            removeAccountEntry: true,
+          });
+          const sessionErr = new SessionExpiredError(
+            formatSessionExpiredMessage(authErr),
+            authErr?.response?.status || 401
+          );
+          sessionErr.response = authErr.response;
+          throw sessionErr;
         }
-      );
+        throw authErr;
+      }
 
       if (requestEpoch !== sessionEpoch) {
         throw new axios.CanceledError('Account switched during authorization');
@@ -909,7 +1076,35 @@ export function createAuthSessionManager({
           isTokenExpiredOrExpiringSoon(bearerToken, 15000)
         ) {
           const resolved = resolveAccountCredentials(accountKey);
-          if (resolved.refreshToken) {
+          const storedAccounts = readStoredAccounts(localStorageObj);
+
+          if (
+            resolved.token &&
+            resolved.token !== bearerToken &&
+            !isTokenExpiredOrExpiringSoon(resolved.token, 15000) &&
+            (!resolved.userData || doesTokenMatchAccount(resolved.token, resolved.userData, storedAccounts))
+          ) {
+            config.headers = config.headers || {};
+            config.headers.Authorization = `Bearer ${resolved.token}`;
+            return config;
+          }
+
+          if (!resolved.refreshToken || isTokenStrictlyExpired(resolved.refreshToken)) {
+            if (resolved.userData) {
+              clearExpiredAccountInStorage(localStorageObj, resolved.userData, { removeAccountEntry: true });
+            }
+            const expiredErr = new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
+            if (
+              !config._suppressSessionExpiredCallback &&
+              typeof onSessionExpiredCb === 'function' &&
+              config._sessionEpoch === sessionEpoch
+            ) {
+              onSessionExpiredCb({ accountKey, error: expiredErr });
+            }
+            return Promise.reject(expiredErr);
+          }
+
+          try {
             const refreshed = await refreshAccountSession(accountKey, {
               refreshToken: resolved.refreshToken,
               userData: config._expectedUserData || resolved.userData,
@@ -918,6 +1113,17 @@ export function createAuthSessionManager({
             });
             config.headers = config.headers || {};
             config.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+          } catch (refreshErr) {
+            if (!isCancelledError(refreshErr) && isGenuineAuthFailure(refreshErr)) {
+              if (
+                !config._suppressSessionExpiredCallback &&
+                typeof onSessionExpiredCb === 'function' &&
+                config._sessionEpoch === sessionEpoch
+              ) {
+                onSessionExpiredCb({ accountKey, error: refreshErr });
+              }
+            }
+            return Promise.reject(refreshErr);
           }
         }
 
@@ -980,8 +1186,11 @@ export function createAuthSessionManager({
             return axiosInstance(config);
           }
 
-          if (!resolved.refreshToken) {
-            const expiredErr = new SessionExpiredError('Session expired. Please log in again.', 401);
+          if (!resolved.refreshToken || isTokenStrictlyExpired(resolved.refreshToken)) {
+            if (resolved.userData) {
+              clearExpiredAccountInStorage(localStorageObj, resolved.userData, { removeAccountEntry: true });
+            }
+            const expiredErr = new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
             if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
               onSessionExpiredCb({ accountKey, error: expiredErr });
             }

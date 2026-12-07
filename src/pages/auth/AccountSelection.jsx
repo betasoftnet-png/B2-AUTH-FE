@@ -1,6 +1,7 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
+import { isTokenStrictlyExpired } from '../../services/authSession';
 import authLogo from '../../assets/auth2.png';
 import betaLogo from '../../assets/beta2.png';
 import cliksBusinessLogo from '../../assets/cliks-business.png';
@@ -80,7 +81,7 @@ const AccountSelection = () => {
                       <div className="account-info">
                         <div className="account-name">{acc.userData.firstName} {acc.userData.lastName}</div>
                         <div className="account-email">{acc.userData.email}</div>
-                        {accessToken === acc.token && <span className="signed-in-tag">Signed in</span>}
+                        {accessToken === acc.token && acc.token && !isTokenStrictlyExpired(acc.token) && <span className="signed-in-tag">Signed in</span>}
                       </div>
                     </div>
                     <button className="remove-account-btn" title="Remove account" disabled={loading} onClick={(e) => {

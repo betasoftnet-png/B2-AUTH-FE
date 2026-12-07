@@ -56,20 +56,24 @@ import * as OTPAuth from 'otpauth';
 import { QRCodeSVG } from 'qrcode.react';
 import './App.css';
 import {
+  SESSION_EXPIRED_MESSAGE,
   STORAGE_KEYS,
   buildAccountTokenRedirectUrl,
   buildOAuthSearchString,
   clearExpiredAccountInStorage,
   createAuthSessionManager,
   doesTokenMatchAccount,
+  formatSessionExpiredMessage,
   getAccountKey,
   getSafeErrorMessage,
+  hasValidOrRefreshableSession,
   isCancelledError,
   isGenuineAuthFailure,
   isTokenExpiredOrExpiringSoon,
   isTokenStrictlyExpired,
   isTransientNetworkOrServerError,
   parseOAuthParams,
+  pruneExpiredSessionsInStorage,
   readStoredAccounts,
   saveOAuthParamsToSession,
   upsertAccountInStorage,
@@ -155,7 +159,7 @@ const getInitialView = () => {
   const storedUser = localStorage.getItem(STORAGE_KEYS.USER_DATA);
   const storedAccounts = readStoredAccounts();
 
-  if (cid && storedAccounts.length > 0 && !refId) return 'account-selection';
+  if (cid && storedAccounts.some(hasValidOrRefreshableSession) && !refId) return 'account-selection';
   if (storedToken && storedUser && !refId && !cid) return 'restoring';
   
   return 'login-email';
@@ -489,7 +493,7 @@ function App() {
         ) {
           return;
         }
-        const msg = getSafeErrorMessage(expiredErr, 'Session expired. Please log in again.');
+        const msg = formatSessionExpiredMessage(expiredErr, SESSION_EXPIRED_MESSAGE);
         handleLogout({ errorMessage: msg });
       },
     });
@@ -660,18 +664,35 @@ function App() {
     const storedRefreshToken = authManager.getActiveRefreshToken();
     const storedUserRaw = localStorage.getItem(STORAGE_KEYS.USER_DATA);
     const storedAccounts = readStoredAccounts();
-    setAccounts(storedAccounts);
 
-    // 1. If it's an OAuth flow (clientId present) and we have accounts, show selection
-    if (parsedOAuth.clientId && storedAccounts.length > 0) {
-      setView('account-selection');
+    // 1. If it's an OAuth flow (clientId present), ensure expired accounts are never presented as active
+    if (parsedOAuth.clientId) {
+      const pruned = pruneExpiredSessionsInStorage(localStorage);
+      setAccounts(pruned.accounts);
+
+      if (pruned.accounts.length > 0) {
+        if (!pruned.accounts.some((acc) => acc.token && acc.token === storedToken)) {
+          setAccessToken('');
+        }
+        setView('account-selection');
+        return;
+      }
+
+      if (pruned.hadExpiredSession || (storedToken && storedUserRaw)) {
+        authManager.clearActiveSessionStorage();
+        setAccessToken('');
+        setUseSavedAccount(false);
+        setError(SESSION_EXPIRED_MESSAGE);
+      }
+      setView('login-email');
       return;
     }
+
+    setAccounts(storedAccounts);
 
     // 2. Regular Session Restoration
     if (storedToken && storedUserRaw && !refId && !parsedOAuth.clientId) {
       const validateAndRestore = async () => {
-        const isProtectedRoute = ['/dashboard', '/security', '/settings', '/activity'].includes(window.location.pathname);
         let parsedUser = null;
         try {
           parsedUser = JSON.parse(storedUserRaw);
@@ -681,7 +702,11 @@ function App() {
         }
 
         if (!doesTokenMatchAccount(storedToken, parsedUser, storedAccounts)) {
-          handleLogout({ preserveIdentifier: true });
+          clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+          handleLogout({
+            errorMessage: SESSION_EXPIRED_MESSAGE,
+            preserveIdentifier: true,
+          });
           return;
         }
 
@@ -689,7 +714,7 @@ function App() {
         if (!hasRefreshSession && isTokenExpiredOrExpiringSoon(storedToken, 0)) {
           clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
           handleLogout({
-            errorMessage: isProtectedRoute ? 'Session expired. Please log in again.' : '',
+            errorMessage: SESSION_EXPIRED_MESSAGE,
             preserveIdentifier: true,
           });
           return;
@@ -757,8 +782,9 @@ function App() {
               }
             }
           } else {
+            clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
             handleLogout({
-              errorMessage: isProtectedRoute ? 'Session expired. Please log in again.' : '',
+              errorMessage: SESSION_EXPIRED_MESSAGE,
             });
           }
         } catch (err) {
@@ -787,10 +813,14 @@ function App() {
 
           if (isGenuineAuthFailure(err)) {
             clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+            handleLogout({
+              errorMessage: formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE),
+            });
+            return;
           }
 
           handleLogout({
-            errorMessage: isProtectedRoute && isGenuineAuthFailure(err) ? 'Session expired. Please log in again.' : '',
+            errorMessage: '',
           });
         } finally {
           if (!cancelled) {
@@ -1671,7 +1701,9 @@ function App() {
     const selectEpoch = authManager.getSessionEpoch();
 
     try {
-      const validSession = await authManager.ensureValidAccessTokenForAccount(account);
+      const validSession = await authManager.ensureValidAccessTokenForAccount(account, {
+        verifyWithBackend: activeClientId === 'account-ui',
+      });
       if (selectEpoch !== authManager.getSessionEpoch()) {
         return;
       }
@@ -1738,6 +1770,9 @@ function App() {
       }
 
       if (isGenuineAuthFailure(err)) {
+        authManager.cancelPendingRequests('Session expired during account selection');
+        authManager.clearActiveSessionStorage();
+        resetInMemoryUserState();
         const updated = clearExpiredAccountInStorage(localStorage, userData, { removeAccountEntry: true });
         setAccounts(updated);
         if (userData?.email) {
@@ -1746,7 +1781,7 @@ function App() {
         setAccessToken('');
         setUseSavedAccount(false);
         setFormData(prev => ({ ...prev, identifier: userData.email || '', password: '' }));
-        setError(getSafeErrorMessage(err, 'Session expired. Please log in again.'));
+        setError(formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE));
         setView('login-email');
         return;
       }
@@ -2625,21 +2660,37 @@ function App() {
     }
   };
 
-  const handleSwitchAccount = (account) => {
+  const handleSwitchAccount = async (account) => {
     authManager.cancelPendingRequests('Switching account');
-    resetInMemoryUserState();
     setError('');
-    authManager.setActiveSessionStorage({
-      token: account.token || '',
-      refreshToken: account.refreshToken || '',
-      userData: account.userData || null,
-    });
-    if (account.userData?.email) {
-      localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, account.userData.email);
-    }
-    setAccessToken(account.token || '');
     setShowAccountSwitcher(false);
-    window.location.reload();
+    try {
+      const validSession = await authManager.ensureValidAccessTokenForAccount(account, {
+        verifyWithBackend: true,
+      });
+      resetInMemoryUserState();
+      authManager.setActiveSessionStorage({
+        token: validSession.accessToken,
+        refreshToken: validSession.refreshToken,
+        userData: validSession.userData || account.userData || null,
+      });
+      if ((validSession.userData || account.userData)?.email) {
+        localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, (validSession.userData || account.userData).email);
+      }
+      setAccessToken(validSession.accessToken);
+      window.location.reload();
+    } catch (err) {
+      if (isCancelledError(err)) return;
+      if (isGenuineAuthFailure(err)) {
+        const updated = clearExpiredAccountInStorage(localStorage, account?.userData || account, {
+          removeAccountEntry: true,
+        });
+        setAccounts(updated);
+        handleLogout({ errorMessage: formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE) });
+        return;
+      }
+      setError('Unable to switch accounts right now. Please try again.');
+    }
   };
 
   const handleSignOutAll = () => {
@@ -2694,10 +2745,33 @@ function App() {
     }
   };
 
-  const handleProfileClick = () => {
-    // fetchFullProfile(accessToken);
-    // setView('profile-details');
-    window.open('https://account.beta-softnet.com?token=' + accessToken, '_blank');
+  const handleProfileClick = async () => {
+    const activeToken = authManager.getActiveAccessToken() || accessToken;
+    const activeUser = profileData || authManager.getActiveUserData();
+    if (!activeToken || !activeUser) {
+      handleLogout({ errorMessage: SESSION_EXPIRED_MESSAGE });
+      return;
+    }
+
+    try {
+      const validSession = await authManager.ensureValidAccessTokenForAccount(
+        {
+          token: activeToken,
+          refreshToken: authManager.getActiveRefreshToken(),
+          userData: activeUser,
+        },
+        { verifyWithBackend: true }
+      );
+      window.open(buildAccountTokenRedirectUrl('https://account.beta-softnet.com', validSession.accessToken), '_blank');
+    } catch (err) {
+      if (isCancelledError(err)) return;
+      if (isGenuineAuthFailure(err)) {
+        clearExpiredAccountInStorage(localStorage, activeUser, { removeAccountEntry: true });
+        handleLogout({ errorMessage: formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE) });
+        return;
+      }
+      setError('Unable to verify session right now. Please try again.');
+    }
   };
 
   const handleAddAccount = () => {

@@ -2,15 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import axios from 'axios';
 import {
+  SESSION_EXPIRED_MESSAGE,
   STORAGE_KEYS,
   buildAuthorizeRedirectUrl,
   buildOAuthSearchString,
   createAuthSessionManager,
   doesTokenMatchAccount,
+  formatSessionExpiredMessage,
+  hasValidOrRefreshableSession,
   isCancelledError,
   isTokenExpiredOrExpiringSoon,
   isTransientNetworkOrServerError,
   parseOAuthParams,
+  pruneExpiredSessionsInStorage,
   upsertAccountInStorage,
 } from './authSession.js';
 
@@ -594,4 +598,135 @@ test('prevents duplicate concurrent /api/oauth/authorize requests and reuses cro
   } finally {
     eject();
   }
+});
+
+test('verifyWithBackend catches backend-invalidated token, refreshes once, and never forwards stale token', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 77, email: 'alice@bnxmail.com', username: 'alice' };
+  const invalidatedJwt = makeJwt({ sub: 'alice@bnxmail.com', userId: 77, expOffsetSec: 600 });
+  const freshJwt = makeJwt({ sub: 'alice@bnxmail.com', userId: 77, expOffsetSec: 3600 });
+  const validRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 77, expOffsetSec: 86400 });
+
+  upsertAccountInStorage(localStorage, { token: invalidatedJwt, refreshToken: validRefresh, userData: alice });
+
+  const calls = [];
+  const client = axios.create({
+    adapter: async (config) => {
+      calls.push({ url: config.url, auth: config.headers?.Authorization });
+      if (config.url.endsWith('/users/me')) {
+        if (config.headers?.Authorization === `Bearer ${invalidatedJwt}`) {
+          const err = new Error('Unauthorized');
+          err.config = config;
+          err.response = {
+            status: 401,
+            data: { success: false, errorCode: 'SESSION_INVALIDATED', message: 'Session invalidated. Please login again.' },
+          };
+          throw err;
+        }
+        if (config.headers?.Authorization === `Bearer ${freshJwt}`) {
+          return {
+            status: 200,
+            data: { success: true, data: { ...alice, firstName: 'Alice' } },
+            headers: {},
+            config,
+          };
+        }
+      }
+      if (config.url.endsWith('/auth/refresh')) {
+        return {
+          status: 200,
+          data: { success: true, data: { ...alice, accessToken: freshJwt, refreshToken: validRefresh } },
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected call: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    const valid = await manager.ensureValidAccessTokenForAccount(
+      { token: invalidatedJwt, refreshToken: validRefresh, userData: alice },
+      { verifyWithBackend: true }
+    );
+    assert.equal(valid.accessToken, freshJwt);
+    assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), freshJwt);
+    assert.equal(calls.filter((c) => c.url.endsWith('/auth/refresh')).length, 1);
+  } finally {
+    eject();
+  }
+});
+
+test('clears expired tokens when refresh fails, surfaces standard session-expired message, and preserves revocation notice', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 88, email: 'alice@bnxmail.com', username: 'alice' };
+  const expiredToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 88, expOffsetSec: -600 });
+  const expiredRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 88, expOffsetSec: -120 });
+  upsertAccountInStorage(localStorage, { token: expiredToken, refreshToken: expiredRefresh, userData: alice });
+
+  assert.equal(hasValidOrRefreshableSession({ token: expiredToken, refreshToken: expiredRefresh }), false);
+
+  let expiredCallbackMsg = '';
+  let networkCalls = 0;
+  const client = axios.create({
+    adapter: async () => {
+      networkCalls += 1;
+      throw new Error('Should not send request with expired access and expired refresh token');
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+    onSessionExpired: ({ error }) => {
+      expiredCallbackMsg = formatSessionExpiredMessage(error);
+    },
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    await assert.rejects(
+      () => client.get('http://localhost:8080/api/emails/list', { headers: { Authorization: `Bearer ${expiredToken}` } }),
+      (err) => err?.isSessionExpired === true && err.message === SESSION_EXPIRED_MESSAGE
+    );
+    assert.equal(networkCalls, 0);
+    assert.equal(expiredCallbackMsg, SESSION_EXPIRED_MESSAGE);
+    assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), null);
+  } finally {
+    eject();
+  }
+
+  // Pruning removes expired-only accounts before OAuth account-selection renders
+  const bob = { userId: 89, email: 'bob@bnxmail.com', username: 'bob' };
+  const validToken = makeJwt({ sub: 'bob@bnxmail.com', userId: 89, expOffsetSec: 3600 });
+  upsertAccountInStorage(localStorage, { token: expiredToken, refreshToken: expiredRefresh, userData: alice });
+  upsertAccountInStorage(localStorage, { token: validToken, refreshToken: '', userData: bob }, );
+  const pruned = pruneExpiredSessionsInStorage(localStorage);
+  assert.equal(pruned.removedCount, 1);
+  assert.equal(pruned.hadExpiredSession, true);
+  assert.equal(pruned.accounts.length, 1);
+  assert.equal(pruned.accounts[0].userData.email, 'bob@bnxmail.com');
+
+  // Explicit revocation message is preserved by formatSessionExpiredMessage
+  const revokedErr = {
+    response: {
+      status: 401,
+      data: {
+        errorCode: 'SESSION_REVOKED',
+        message: 'Your application access has been revoked. Please sign in again to continue.',
+      },
+    },
+  };
+  assert.equal(
+    formatSessionExpiredMessage(revokedErr),
+    'Your application access has been revoked. Please sign in again to continue.'
+  );
 });
