@@ -39,7 +39,7 @@ const makeJwt = ({ sub, userId, expOffsetSec }) => {
 test('preserves client_id, redirect_uri, state, and PKCE params across OAuth flow', () => {
   const sessionStorage = createMemoryStorage();
   const search =
-    '?client_id=cliks-business&redirect_uri=https%3A%2F%2Fcliksbusiness.com%2Fauth&state=xyz123&mode=business&code_challenge=abc_challenge&code_challenge_method=S256';
+    '?client_id=cliks-business&redirect_uri=https%3A%2F%2Fcliksbusiness.com%2Fauth&state=xyz123&mode=business&code_challenge=abc_challenge&code_challenge_method=S256&prompt=login';
 
   const parsed = parseOAuthParams(search, '/', sessionStorage);
   assert.equal(parsed.clientId, 'cliks-business');
@@ -48,6 +48,7 @@ test('preserves client_id, redirect_uri, state, and PKCE params across OAuth flo
   assert.equal(parsed.registrationMode, 'business');
   assert.equal(parsed.codeChallenge, 'abc_challenge');
   assert.equal(parsed.codeChallengeMethod, 'S256');
+  assert.equal(parsed.prompt, 'login');
 
   // Visiting legal page restores saved OAuth params from sessionStorage
   const legalParsed = parseOAuthParams('', '/privacy-policy', sessionStorage);

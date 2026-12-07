@@ -215,6 +215,7 @@ export const emptyOAuthParams = () => ({
   responseType: '',
   scope: '',
   nonce: '',
+  prompt: '',
 });
 
 export const saveOAuthParamsToSession = (params, sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null) => {
@@ -260,6 +261,7 @@ export const parseOAuthParams = (
       responseType: params.get('response_type') || '',
       scope: params.get('scope') || '',
       nonce: params.get('nonce') || '',
+      prompt: params.get('prompt') || '',
     };
     saveOAuthParamsToSession(parsed, sessionStorageObj);
     return parsed;
@@ -289,6 +291,7 @@ export const buildOAuthSearchString = (oauthParams) => {
   if (oauthParams.responseType) sp.set('response_type', oauthParams.responseType);
   if (oauthParams.scope) sp.set('scope', oauthParams.scope);
   if (oauthParams.nonce) sp.set('nonce', oauthParams.nonce);
+  if (oauthParams.prompt) sp.set('prompt', oauthParams.prompt);
   const str = sp.toString();
   return str ? `?${str}` : '';
 };
