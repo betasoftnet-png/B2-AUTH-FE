@@ -171,18 +171,105 @@ export const isCancelledError = (err) => {
 
 export const isTransientNetworkOrServerError = (err) => {
   if (!err || isCancelledError(err)) return false;
-  if (!err.response) return true;
-  const status = err.response.status;
+  const status = err.response?.status;
   if (status >= 500) return true;
   if (err.response?.data?.data === 'REFRESH_TEMPORARY_ERROR') return true;
-  return false;
+  if (err.response) return false;
+  // Distinguish real network/timeout errors from synchronous JS/validation Errors without err.response
+  return Boolean(
+    err.isAxiosError ||
+    axios.isAxiosError?.(err) ||
+    err.code === 'ERR_NETWORK' ||
+    err.code === 'ECONNABORTED' ||
+    err.code === 'ETIMEDOUT' ||
+    err.isTransient
+  );
 };
 
 export const isGenuineAuthFailure = (err) => {
   if (!err || isCancelledError(err)) return false;
   if (err.isSessionExpired) return true;
   const status = err.response?.status;
-  return status === 401 || status === 403;
+  return status === 401;
+};
+
+export const classifyAuthRequestError = (err) => {
+  if (!err || isCancelledError(err)) {
+    return { kind: 'cancelled', message: '' };
+  }
+
+  const status = err.response?.status;
+  if (status === 400) {
+    const msg = getSafeErrorMessage(err, 'Invalid OAuth authorization request.');
+    return { kind: 'bad_request', status: 400, message: `SSO Error: ${msg}` };
+  }
+
+  if (status === 403) {
+    return {
+      kind: 'forbidden',
+      status: 403,
+      message: getSafeErrorMessage(err, 'Access is restricted for this account.'),
+    };
+  }
+
+  if (status === 429) {
+    const retryAfter = err.response?.headers?.['retry-after'] ?? err.response?.headers?.['Retry-After'];
+    const waitSec = retryAfter && !Number.isNaN(Number(retryAfter)) ? Number(retryAfter) : null;
+    return {
+      kind: 'rate_limit',
+      status: 429,
+      retryAfter: waitSec,
+      message: waitSec
+        ? `Too many requests. Please wait ${waitSec} seconds and try again.`
+        : 'Too many requests. Please wait a moment and try again.',
+    };
+  }
+
+  if (status === 401 || err.isSessionExpired) {
+    return {
+      kind: 'unauthorized',
+      status: 401,
+      message: formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE),
+    };
+  }
+
+  if (
+    (typeof status === 'number' && status >= 500) ||
+    err.response?.data?.data === 'REFRESH_TEMPORARY_ERROR'
+  ) {
+    return {
+      kind: 'server_error',
+      status: status || 500,
+      message: 'Authentication server is temporarily unavailable. Please try again.',
+    };
+  }
+
+  const isTimeout =
+    err.code === 'ECONNABORTED' ||
+    err.code === 'ETIMEDOUT' ||
+    (typeof err.message === 'string' && /timeout/i.test(err.message));
+
+  if (isTimeout) {
+    return {
+      kind: 'timeout',
+      status: 0,
+      message: 'Request timed out. Please check your connection and try again.',
+    };
+  }
+
+  if (isTransientNetworkOrServerError(err)) {
+    return {
+      kind: 'network',
+      status: 0,
+      message: 'Unable to reach the authentication server. Please check your connection and try again.',
+    };
+  }
+
+  return {
+    kind: 'error',
+    status: status || 0,
+    message: getSafeErrorMessage(err, 'Unable to complete sign-in. Please try again.'),
+  };
 };
 
 export const getSafeErrorMessage = (err, fallback = 'Something went wrong. Please try again.') => {
@@ -543,11 +630,14 @@ export class SessionExpiredError extends Error {
   }
 }
 
+const REQUEST_TIMEOUT_MS = 15000;
+
 export function createAuthSessionManager({
   axiosInstance = axios,
   apiBase,
   localStorageObj = typeof window !== 'undefined' ? window.localStorage : null,
   sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS,
   onSessionUpdated = null,
   onSessionExpired = null,
 } = {}) {
@@ -575,6 +665,7 @@ export function createAuthSessionManager({
       // Ignore abort errors
     }
     abortController = new AbortController();
+    refreshPromises.clear();
     oauthAuthorizeInFlight = null;
   };
 
@@ -740,6 +831,7 @@ export function createAuthSessionManager({
           {
             _skipAuthInterceptor: true,
             _sessionEpoch: epoch,
+            timeout: requestTimeoutMs,
             signal: abortController.signal,
           }
         );
@@ -841,15 +933,39 @@ export function createAuthSessionManager({
   const verifySessionWithBackend = async (session, { epoch = sessionEpoch } = {}) => {
     const candidateUser = session?.userData || null;
     const candidateKey = session?.accountKey || getAccountKey(candidateUser) || '__active__';
+    const isRetryableVerifyFailure = (err) => {
+      if (isCancelledError(err)) return false;
+      const status = err?.response?.status;
+      return status === 502 || status === 503 || status === 504 || err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT';
+    };
+
     try {
-      const meRes = await axiosInstance.get(`${apiBase}/users/me`, {
-        headers: { Authorization: `Bearer ${session.accessToken}` },
-        _accountKey: candidateKey,
-        _expectedUserData: candidateUser,
-        _sessionEpoch: epoch,
-        _suppressSessionExpiredCallback: true,
-        signal: abortController.signal,
-      });
+      let meRes;
+      try {
+        meRes = await axiosInstance.get(`${apiBase}/users/me`, {
+          headers: { Authorization: `Bearer ${session.accessToken}` },
+          _accountKey: candidateKey,
+          _expectedUserData: candidateUser,
+          _sessionEpoch: epoch,
+          _suppressSessionExpiredCallback: true,
+          timeout: requestTimeoutMs,
+          signal: abortController.signal,
+        });
+      } catch (firstErr) {
+        if (!isRetryableVerifyFailure(firstErr) || epoch !== sessionEpoch) {
+          throw firstErr;
+        }
+        // Single bounded retry only for idempotent GET /users/me on transient gateway/timeout errors
+        meRes = await axiosInstance.get(`${apiBase}/users/me`, {
+          headers: { Authorization: `Bearer ${session.accessToken}` },
+          _accountKey: candidateKey,
+          _expectedUserData: candidateUser,
+          _sessionEpoch: epoch,
+          _suppressSessionExpiredCallback: true,
+          timeout: requestTimeoutMs,
+          signal: abortController.signal,
+        });
+      }
 
       if (epoch !== sessionEpoch) {
         throw new axios.CanceledError('Account changed during session validation');
@@ -893,6 +1009,9 @@ export function createAuthSessionManager({
       }
       if (isTransientNetworkOrServerError(err) || err.isTransient) {
         err.isTransient = true;
+        throw err;
+      }
+      if (err?.response?.status === 403) {
         throw err;
       }
       if (isGenuineAuthFailure(err)) {
@@ -994,6 +1113,7 @@ export function createAuthSessionManager({
             _expectedUserData: validSession.userData,
             _sessionEpoch: requestEpoch,
             _suppressSessionExpiredCallback: true,
+            timeout: requestTimeoutMs,
             signal: abortController.signal,
           }
         );

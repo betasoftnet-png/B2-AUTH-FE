@@ -60,6 +60,7 @@ import {
   STORAGE_KEYS,
   buildAccountTokenRedirectUrl,
   buildOAuthSearchString,
+  classifyAuthRequestError,
   clearExpiredAccountInStorage,
   createAuthSessionManager,
   doesTokenMatchAccount,
@@ -1613,13 +1614,9 @@ function App() {
         if (isCancelledError(authErr)) {
           return false;
         }
-        console.error('SSO Authorization Error:', authErr?.response?.status || authErr?.message);
-        if (isTransientNetworkOrServerError(authErr) || authErr.isTransient) {
-          setError('Network or server error while completing authorization. Please try again.');
-        } else {
-          const ssoMsg = getSafeErrorMessage(authErr, 'SSO authorization failed');
-          setError(`SSO Error: ${ssoMsg}`);
-        }
+        const classified = classifyAuthRequestError(authErr);
+        console.error('SSO Authorization Error:', classified.status || classified.kind, classified.message);
+        setError(classified.message);
         return false;
       }
     }
@@ -1702,7 +1699,7 @@ function App() {
 
     try {
       const validSession = await authManager.ensureValidAccessTokenForAccount(account, {
-        verifyWithBackend: activeClientId === 'account-ui',
+        verifyWithBackend: true,
       });
       if (selectEpoch !== authManager.getSessionEpoch()) {
         return;
@@ -1757,19 +1754,9 @@ function App() {
         return;
       }
 
-      if (isTransientNetworkOrServerError(err) || err.isTransient) {
-        // Keep saved account intact on temporary network/server errors
-        setError('Network or server error. Please try again.');
-        return;
-      }
+      const classified = classifyAuthRequestError(err);
 
-      const status = err?.response?.status;
-      if (status === 400) {
-        setError(`SSO Error: ${getSafeErrorMessage(err, 'SSO authorization failed')}`);
-        return;
-      }
-
-      if (isGenuineAuthFailure(err)) {
+      if (classified.kind === 'unauthorized') {
         authManager.cancelPendingRequests('Session expired during account selection');
         authManager.clearActiveSessionStorage();
         resetInMemoryUserState();
@@ -1779,14 +1766,14 @@ function App() {
           localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, userData.email);
         }
         setAccessToken('');
-        setUseSavedAccount(false);
+        setUseSavedAccount(Boolean(userData?.email));
         setFormData(prev => ({ ...prev, identifier: userData.email || '', password: '' }));
-        setError(formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE));
+        setError(classified.message || SESSION_EXPIRED_MESSAGE);
         setView('login-email');
         return;
       }
 
-      setError(getSafeErrorMessage(err, 'Unable to sign in with selected account. Please try again.'));
+      setError(classified.message);
     } finally {
       selectAccountInFlightRef.current = false;
       setLoading(false);

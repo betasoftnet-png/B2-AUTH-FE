@@ -6,6 +6,7 @@ import {
   STORAGE_KEYS,
   buildAuthorizeRedirectUrl,
   buildOAuthSearchString,
+  classifyAuthRequestError,
   createAuthSessionManager,
   doesTokenMatchAccount,
   formatSessionExpiredMessage,
@@ -729,4 +730,174 @@ test('clears expired tokens when refresh fails, surfaces standard session-expire
     formatSessionExpiredMessage(revokedErr),
     'Your application access has been revoked. Please sign in again to continue.'
   );
+});
+
+test('classifies 400, 401, 403, 429, 5xx, timeout, network, and JS validation errors distinctly', () => {
+  assert.equal(isTransientNetworkOrServerError(new Error('Missing OAuth client_id or redirect_uri.')), false);
+  const badReq = classifyAuthRequestError({ response: { status: 400, data: { message: 'Invalid redirect_uri' } } });
+  assert.equal(badReq.kind, 'bad_request');
+  assert.equal(badReq.message, 'SSO Error: Invalid redirect_uri');
+
+  const unauth = classifyAuthRequestError({ response: { status: 401, data: { errorCode: 'TOKEN_EXPIRED' } } });
+  assert.equal(unauth.kind, 'unauthorized');
+  assert.equal(unauth.message, SESSION_EXPIRED_MESSAGE);
+
+  const forbidden = classifyAuthRequestError({
+    response: { status: 403, data: { message: 'Account is suspended by administrator.' } },
+  });
+  assert.equal(forbidden.kind, 'forbidden');
+  assert.equal(forbidden.message, 'Account is suspended by administrator.');
+
+  const rateLimited = classifyAuthRequestError({
+    response: { status: 429, headers: { 'retry-after': '30' }, data: {} },
+  });
+  assert.equal(rateLimited.kind, 'rate_limit');
+  assert.ok(rateLimited.message.includes('30 seconds'));
+
+  const gatewayErr = classifyAuthRequestError({ response: { status: 503, data: {} } });
+  assert.equal(gatewayErr.kind, 'server_error');
+
+  const timeoutErr = classifyAuthRequestError({ isAxiosError: true, code: 'ECONNABORTED', message: 'timeout of 15000ms exceeded' });
+  assert.equal(timeoutErr.kind, 'timeout');
+
+  const netErr = classifyAuthRequestError({ isAxiosError: true, code: 'ERR_NETWORK', message: 'Network Error' });
+  assert.equal(netErr.kind, 'network');
+});
+
+test('account selection clears cancelled refresh epoch, retries transient /users/me once, and completes repeated SSO logins', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 301, email: 'alice@bnxmail.com', username: 'alice' };
+  const bob = { userId: 302, email: 'bob@bnxmail.com', username: 'bob' };
+
+  const aliceExpired = makeJwt({ sub: 'alice@bnxmail.com', userId: 301, expOffsetSec: -60 });
+  const aliceRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 301, expOffsetSec: 86400 });
+  const aliceFresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 301, expOffsetSec: 3600 });
+
+  const bobToken1 = makeJwt({ sub: 'bob@bnxmail.com', userId: 302, expOffsetSec: 3600 });
+  const bobToken2 = makeJwt({ sub: 'bob@bnxmail.com', userId: 302, expOffsetSec: 3600 });
+  const bobRefresh = makeJwt({ sub: 'bob@bnxmail.com', userId: 302, expOffsetSec: 86400 });
+
+  upsertAccountInStorage(localStorage, { token: aliceExpired, refreshToken: aliceRefresh, userData: alice });
+  upsertAccountInStorage(localStorage, { token: bobToken1, refreshToken: bobRefresh, userData: bob });
+
+  let meAttemptsForAlice = 0;
+  let markFirstRefreshStarted;
+  const firstRefreshStarted = new Promise((resolve) => {
+    markFirstRefreshStarted = resolve;
+  });
+  let releaseFirstRefresh;
+  let refreshCalls = 0;
+  const authorizeTokens = [];
+
+  const client = axios.create({
+    adapter: async (config) => {
+      if (config.url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          markFirstRefreshStarted?.();
+          await new Promise((resolve) => {
+            releaseFirstRefresh = resolve;
+          });
+          if (config.signal?.aborted) {
+            throw new axios.CanceledError('aborted');
+          }
+        }
+        return {
+          status: 200,
+          data: { success: true, data: { ...alice, accessToken: aliceFresh, refreshToken: aliceRefresh } },
+          headers: {},
+          config,
+        };
+      }
+      if (config.url.endsWith('/users/me')) {
+        const auth = config.headers?.Authorization;
+        if (auth === `Bearer ${aliceFresh}`) {
+          meAttemptsForAlice += 1;
+          if (meAttemptsForAlice === 1) {
+            const err = new Error('Bad Gateway');
+            err.config = config;
+            err.response = { status: 503, data: {} };
+            throw err;
+          }
+          return { status: 200, data: { success: true, data: alice }, headers: {}, config };
+        }
+        if (auth === `Bearer ${bobToken1}` || auth === `Bearer ${bobToken2}`) {
+          return { status: 200, data: { success: true, data: bob }, headers: {}, config };
+        }
+      }
+      if (config.url.endsWith('/oauth/authorize')) {
+        const body = JSON.parse(config.data);
+        authorizeTokens.push({ clientId: body.clientId, auth: config.headers?.Authorization });
+        return {
+          status: 200,
+          data: { success: true, data: { code: `code-${body.clientId}-${authorizeTokens.length}`, state: body.state } },
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected URL: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    // Trigger an epoch-1 refresh for Alice, then immediately cancel and switch to Alice via new epoch
+    const stalled = manager.refreshAccountSession('id:301', { refreshToken: aliceRefresh, userData: alice });
+    await firstRefreshStarted;
+    manager.cancelPendingRequests('Switching to selected account');
+    releaseFirstRefresh?.();
+    await stalled.catch(() => {});
+
+    // Account selection validates Alice via /users/me (recovers from one 503) and authorizes Cliks Business
+    const verifiedAlice = await manager.ensureValidAccessTokenForAccount(
+      { token: aliceExpired, refreshToken: aliceRefresh, userData: alice },
+      { verifyWithBackend: true }
+    );
+    assert.equal(verifiedAlice.accessToken, aliceFresh);
+    assert.equal(meAttemptsForAlice, 2);
+
+    const cliksAuth = await manager.authorizeOAuth({
+      clientId: 'cliks-business',
+      redirectUri: 'https://cliksbusiness.com/auth',
+      state: 'c1',
+      token: verifiedAlice.accessToken,
+      refreshToken: aliceRefresh,
+      userData: alice,
+    });
+    assert.equal(cliksAuth.code, 'code-cliks-business-1');
+
+    // Repeated login / switching to Bob across Bit Tool, Beta Website, and Beta Storage uses Bob's token only
+    for (const [cid, uri, tok] of [
+      ['bit-tool', 'https://bit-tool.com/auth', bobToken1],
+      ['beta_website', 'https://www.beta-softnet.com/', bobToken2],
+      ['beta-storage', 'https://storage.beta-softnet.com/', bobToken2],
+    ]) {
+      const verifiedBob = await manager.ensureValidAccessTokenForAccount(
+        { token: tok, refreshToken: bobRefresh, userData: bob },
+        { verifyWithBackend: true }
+      );
+      const auth = await manager.authorizeOAuth({
+        clientId: cid,
+        redirectUri: uri,
+        state: 's',
+        token: verifiedBob.accessToken,
+        refreshToken: bobRefresh,
+        userData: bob,
+      });
+      assert.ok(auth.code.startsWith(`code-${cid}-`));
+    }
+
+    assert.equal(authorizeTokens[0].auth, `Bearer ${aliceFresh}`);
+    assert.equal(authorizeTokens[1].auth, `Bearer ${bobToken1}`);
+    assert.equal(authorizeTokens[2].auth, `Bearer ${bobToken2}`);
+    assert.equal(authorizeTokens[3].auth, `Bearer ${bobToken2}`);
+  } finally {
+    eject();
+  }
 });
