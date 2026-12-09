@@ -2,7 +2,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import React, { useEffect } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAppContext } from '../context/AppContext';
-import { buildOAuthSearchString } from '../services/authSession';
+import { buildOAuthSearchString, isSameAccountEntry, parseJwtClaims } from '../services/authSession';
 import {
   LayoutDashboard, Mail, ShieldCheck, LogOut,
   CheckCircle, Building, Briefcase, Plus, ChevronRight, ChevronDown, User,Check, X, RefreshCw
@@ -38,8 +38,20 @@ const DashboardLayout = () => {
     const timer = setTimeout(() => {
       setHasMounted(true);
     }, 50);
-    return () => clearTimeout(timer);
+    const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
+  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+  const displayFirstName = profileData?.firstName ?? formData.firstName;
+  const displayLastName = profileData?.lastName ?? formData.lastName;
+  const displayEmail = profileData?.email || formData.identifier;
+
+  return () => clearTimeout(timer);
   }, []);
+
+  const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
+  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+  const displayFirstName = profileData?.firstName ?? formData.firstName;
+  const displayLastName = profileData?.lastName ?? formData.lastName;
+  const displayEmail = profileData?.email || formData.identifier;
 
   return (
       <div className={`dashboard-container ${!isDashboard ? 'no-sidebar' : ''} ${hasMounted ? 'sidebar-animated' : 'no-transition'}`}>
@@ -88,10 +100,10 @@ const DashboardLayout = () => {
                 onClick={() => setShowAccountSwitcher(!showAccountSwitcher)}
               >
                 <div className="avatar-circle-elite">
-                  {formData.firstName?.[0] || formData.identifier?.[0]?.toUpperCase() || 'U'}
+                  {displayFirstName?.[0] || displayEmail?.[0]?.toUpperCase() || 'U'}
                 </div>
                 <span className="profile-display-name">
-                  {formData.firstName ? `${formData.firstName} ${formData.lastName || ''}`.trim() : (formData.identifier || 'User')}
+                  {displayFirstName ? `${displayFirstName} ${displayLastName || ''}`.trim() : (displayEmail || 'User')}
                 </span>
                 <ChevronDown 
                   size={16} 
@@ -109,11 +121,11 @@ const DashboardLayout = () => {
                   <div className="switcher-panel animate-scale-in">
                     <div className="current-account-banner">
                       <div className="banner-avatar">
-                        {formData.firstName?.[0] || formData.identifier?.[0]?.toUpperCase() || 'U'}
+                        {displayFirstName?.[0] || displayEmail?.[0]?.toUpperCase() || 'U'}
                       </div>
                       <div className="banner-info">
-                        <div className="banner-name">{formData.firstName} {formData.lastName}</div>
-                        <div className="banner-email">{formData.identifier}</div>
+                        <div className="banner-name">{displayFirstName} {displayLastName}</div>
+                        <div className="banner-email">{displayEmail}</div>
                         <div className="banner-tags" style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginTop: '6px' }}>
                           <span style={{ fontSize: '10px', background: 'var(--primary-soft)', color: 'var(--primary)', padding: '3px 10px', borderRadius: '12px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
                             {profileData?.accountType === 'PUBLIC' ? 'PERSONAL' : (profileData?.accountType || 'PERSONAL')}
@@ -130,9 +142,9 @@ const DashboardLayout = () => {
                     </div>
 
                     <div className="other-accounts-section">
-                      {accounts.filter(a => a.token !== accessToken).map(account => (
+                      {accounts.filter(a => !(a.token === accessToken || (activeIdentity && isSameAccountEntry(a, activeIdentity)))).map(account => (
                         <div
-                          key={account.userData?.email}
+                          key={account.userData?.userId || account.userData?.email}
                           className="account-row"
                           onClick={() => handleSwitchAccount(account)}
                         >
@@ -202,7 +214,13 @@ const DashboardLayout = () => {
                 return <Mail size={16} />;
               };
 
-              return (
+              const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
+  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+  const displayFirstName = profileData?.firstName ?? formData.firstName;
+  const displayLastName = profileData?.lastName ?? formData.lastName;
+  const displayEmail = profileData?.email || formData.identifier;
+
+  return (
                 <button
                   key={category}
                   className={`sidebar-item ${isActive ? 'active' : ''}`}

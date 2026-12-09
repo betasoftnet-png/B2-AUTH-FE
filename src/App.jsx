@@ -70,14 +70,17 @@ import {
   hasValidOrRefreshableSession,
   isCancelledError,
   isGenuineAuthFailure,
+  isSameAccountEntry,
   isTokenExpiredOrExpiringSoon,
   isTokenStrictlyExpired,
   isTransientNetworkOrServerError,
+  parseJwtClaims,
   parseOAuthParams,
   pruneExpiredSessionsInStorage,
   readStoredAccounts,
   saveOAuthParamsToSession,
   upsertAccountInStorage,
+  validateAuthenticatedIdentity,
 } from './services/authSession';
 import { validateRecoveryForm } from './services/recoveryValidation';
 import {
@@ -296,6 +299,8 @@ function App() {
   const signupSubmitRef = useRef(false);
   const loginInFlightRef = useRef(false);
   const selectAccountInFlightRef = useRef(false);
+  const pendingLoginIdentifierRef = useRef('');
+  const previousActiveSessionRef = useRef(null);
   const forgotOptionsInFlightRef = useRef(false);
   const forgotSendOtpInFlightRef = useRef(false);
   const forgotVerifyOtpInFlightRef = useRef(false);
@@ -410,14 +415,45 @@ function App() {
   };
 
   const handleLogout = (options = {}) => {
+    const isSyntheticEvent = Boolean(options && typeof options === 'object' && options.nativeEvent);
     const {
       errorMessage = '',
       preserveIdentifier = true,
       toAccountSelection = false,
-    } = options && typeof options === 'object' && !options.nativeEvent ? options : {};
+      removeActiveAccount = isSyntheticEvent,
+    } = options && typeof options === 'object' && !isSyntheticEvent ? options : {};
+
+    const activeTokenBeforeLogout = authManager.getActiveAccessToken() || accessToken;
+    const activeRefreshBeforeLogout = authManager.getActiveRefreshToken();
+    const activeUserBeforeLogout = authManager.getActiveUserData() || profileData;
 
     authManager.cancelPendingRequests('User logged out');
-    authManager.clearActiveSessionStorage();
+    previousActiveSessionRef.current = null;
+    pendingLoginIdentifierRef.current = '';
+
+    if (removeActiveAccount && activeRefreshBeforeLogout) {
+      axios
+        .post(
+          `${API_BASE}/auth/logout`,
+          { refreshToken: activeRefreshBeforeLogout },
+          { _skipAuthInterceptor: true }
+        )
+        .catch(() => {});
+    }
+
+    if (removeActiveAccount && (activeUserBeforeLogout || activeTokenBeforeLogout)) {
+      clearExpiredAccountInStorage(
+        localStorage,
+        {
+          token: activeTokenBeforeLogout,
+          userData: activeUserBeforeLogout || undefined,
+        },
+        { removeAccountEntry: true }
+      );
+    } else {
+      authManager.clearActiveSessionStorage();
+    }
+
     resetInMemoryUserState();
     setLoading(false);
     setError(errorMessage);
@@ -450,10 +486,25 @@ function App() {
     }
   };
 
+  const stashActiveSessionIfPresent = () => {
+    const activeTok = authManager.getActiveAccessToken() || accessToken;
+    const activeUsr = authManager.getActiveUserData() || profileData;
+    const activeRef = authManager.getActiveRefreshToken();
+    if (activeTok && activeUsr) {
+      previousActiveSessionRef.current = {
+        token: activeTok,
+        refreshToken: activeRef,
+        userData: activeUsr,
+      };
+    }
+  };
+
   const handleUseAnotherAccount = () => {
+    stashActiveSessionIfPresent();
     authManager.cancelPendingRequests('Use another account');
     authManager.clearActiveSessionStorage();
     resetInMemoryUserState();
+    pendingLoginIdentifierRef.current = '';
     setLoading(false);
     setError('');
     setUseSavedAccount(false);
@@ -462,9 +513,11 @@ function App() {
   };
 
   const handleSwitchAccountSelection = () => {
+    stashActiveSessionIfPresent();
     authManager.cancelPendingRequests('Switch account selection');
     authManager.clearActiveSessionStorage();
     resetInMemoryUserState();
+    pendingLoginIdentifierRef.current = '';
     setLoading(false);
     setError('');
     setUseSavedAccount(false);
@@ -760,6 +813,7 @@ function App() {
               setUserEmails(fetchedEmailsList);
             }
             const profile = meRes.data.data;
+            const restoreKey = getAccountKey(profile);
             setProfileData(profile);
             syncAuthenticatedAccountMetadata(latestToken, { emails: fetchedEmailsList, profile });
             setFormData(prev => ({
@@ -769,9 +823,9 @@ function App() {
               lastName: profile.lastName || ''
             }));
             // fetch others in parallel
-            fetchSessions(latestToken);
-            fetchExternalSessions(latestToken);
-            fetchRecoveryInfo(latestToken);
+            fetchSessions(latestToken, { accountKey: restoreKey });
+            fetchExternalSessions(latestToken, { accountKey: restoreKey });
+            fetchRecoveryInfo(latestToken, { accountKey: restoreKey });
             fetchAuthenticatorAccounts(latestToken);
 
             if (profile.accountType === 'BUSINESS' && !profile.onboarded) {
@@ -895,19 +949,37 @@ function App() {
     return () => clearTimeout(timer);
   }, [formData.firstName, formData.lastName, formData.dob, signupType]);
 
+  const resolveTokenRequestMeta = (token, explicitAccountKey = '') => {
+    const claims = parseJwtClaims(token);
+    const claimKey = claims?.userId != null
+      ? `id:${claims.userId}`
+      : (claims?.sub ? `email:${String(claims.sub).trim().toLowerCase()}` : '');
+    return {
+      accountKey: explicitAccountKey || claimKey || undefined,
+      claims,
+    };
+  };
+
   // API CALLS
-  const fetchEmails = async (token) => {
+  const fetchEmails = async (token, { fallbackProfile = null, accountKey = '' } = {}) => {
     if (!token) return;
     setEmailsLoading(true);
     try {
+      const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/emails/list`, {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
       });
       if (!isTokenStillActive(token)) return;
       if (res.data.success) {
         const emailsList = res.data.data.emails || [];
         setUserEmails(emailsList);
-        syncAuthenticatedAccountMetadata(token, { emails: emailsList, profile: profileData });
+        const safeProfile =
+          fallbackProfile ||
+          (profileData && isSameAccountEntry({ userData: profileData }, { token }) ? profileData : null);
+        if (safeProfile) {
+          syncAuthenticatedAccountMetadata(token, { emails: emailsList, profile: safeProfile });
+        }
       }
     } catch (err) {
       if (!isCancelledError(err)) {
@@ -921,12 +993,15 @@ function App() {
     }
   };
 
-  const fetchSessions = async (token) => {
+  const fetchSessions = async (token, { accountKey = '' } = {}) => {
     if (!token) return;
     try {
+      const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/auth/sessions`, {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
       });
+      if (!isTokenStillActive(token)) return;
       if (res.data.success) {
         setSessions(res.data.data);
       }
@@ -937,12 +1012,14 @@ function App() {
     }
   };
 
-  const fetchExternalSessions = async (token) => {
+  const fetchExternalSessions = async (token, { accountKey = '' } = {}) => {
     if (!token) return;
     const reqSeq = ++externalSessionsReqSeqRef.current;
     try {
+      const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/auth/sessions/external`, {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
       });
       if (reqSeq !== externalSessionsReqSeqRef.current || !isTokenStillActive(token)) {
         return;
@@ -1120,12 +1197,15 @@ function App() {
   };
 
 
-  const fetchRecoveryInfo = async (token) => {
+  const fetchRecoveryInfo = async (token, { accountKey = '' } = {}) => {
     if (!token) return;
     try {
+      const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/users/recovery`, {
-        headers: { Authorization: `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
+        ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
       });
+      if (!isTokenStillActive(token)) return;
       if (res.data.success) {
         setRecoveryInfo(res.data.data);
       }
@@ -1539,7 +1619,7 @@ function App() {
     }
   };
 
-  const finalizeAuthenticatedSession = async (authData, { isRecoveryFallback = false } = {}) => {
+  const finalizeAuthenticatedSession = async (authData, { isRecoveryFallback = false, expectedIdentifier = '' } = {}) => {
     const token = authData?.accessToken;
     const refreshToken = authData?.refreshToken || '';
     const userAccountType = authData?.accountType;
@@ -1554,6 +1634,16 @@ function App() {
       return false;
     }
 
+    const storedSnapshot = readStoredAccounts();
+    const identityCheck = validateAuthenticatedIdentity(authData, {
+      expectedIdentifier: expectedIdentifier || pendingLoginIdentifierRef.current,
+      allAccounts: storedSnapshot,
+    });
+    if (!identityCheck.valid) {
+      setError(identityCheck.reason || 'Authenticated account identity mismatch. Please try again.');
+      return false;
+    }
+
     if (activeRegistrationMode === 'business' && userAccountType !== 'BUSINESS') {
       setError('This application requires a Business account.');
       return false;
@@ -1565,7 +1655,7 @@ function App() {
     }
 
     const accountUserData = {
-      userId: authData.userId,
+      userId: authData.userId ?? identityCheck.claims?.userId ?? null,
       email: authData.email,
       username: authData.username,
       firstName: authData.firstName,
@@ -1577,6 +1667,11 @@ function App() {
       mailboxes: authData.mailboxes,
       profilePictureUrl: authData.profilePictureUrl,
     };
+
+    const resolvedAccountKey = getAccountKey(accountUserData);
+    pendingLoginIdentifierRef.current = '';
+    previousActiveSessionRef.current = null;
+    setTempToken('');
 
     if (authData.email) {
       localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, authData.email);
@@ -1633,24 +1728,30 @@ function App() {
         identifier: authData.email || prev.identifier,
         firstName: authData.firstName || '',
         lastName: authData.lastName || '',
+        password: '',
+        otp: '',
       }));
-      fetchEmails(token);
+      fetchEmails(token, { fallbackProfile: accountUserData, accountKey: resolvedAccountKey });
       axios
         .get(`${API_BASE}/users/me`, {
           headers: { Authorization: `Bearer ${token}` },
+          _accountKey: resolvedAccountKey,
+          _expectedUserData: accountUserData,
           _suppressSessionExpiredCallback: true,
         })
         .then((meRes) => {
           if (meRes.data?.success && isTokenStillActive(token)) {
             const profile = meRes.data.data;
-            setProfileData(profile);
-            syncAuthenticatedAccountMetadata(token, { profile });
+            if (isSameAccountEntry({ userData: accountUserData, token }, profile)) {
+              setProfileData(profile);
+              syncAuthenticatedAccountMetadata(token, { profile });
+            }
           }
         })
         .catch(() => {});
-      fetchSessions(token);
-      fetchExternalSessions(token);
-      fetchRecoveryInfo(token);
+      fetchSessions(token, { accountKey: resolvedAccountKey });
+      fetchExternalSessions(token, { accountKey: resolvedAccountKey });
+      fetchRecoveryInfo(token, { accountKey: resolvedAccountKey });
       fetchAuthenticatorAccounts(token);
 
       if (authData.accountType === 'BUSINESS' && !authData.onboarded) {
@@ -1859,12 +1960,13 @@ function App() {
     loginInFlightRef.current = true;
     setLoading(true);
     setError('');
+    setTempToken('');
 
     // Cancel any lingering requests from a previous session before authenticating
     authManager.cancelPendingRequests('Starting login');
 
-    localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, formData.identifier);
     const normalizedEmail = normalizeIdentifier(formData.identifier);
+    pendingLoginIdentifierRef.current = normalizedEmail;
 
     try {
       const loginRes = await axios.post(`${API_BASE}/auth/login`, {
@@ -1882,11 +1984,13 @@ function App() {
           return;
         }
 
-        await finalizeAuthenticatedSession(data);
+        await finalizeAuthenticatedSession(data, { expectedIdentifier: normalizedEmail });
       } else {
+        pendingLoginIdentifierRef.current = '';
         setError(loginRes.data.message || 'Invalid email or password. Please try again.');
       }
     } catch (err) {
+      pendingLoginIdentifierRef.current = '';
       if (isCancelledError(err)) return;
 
       console.error('Login Error:', err?.response?.status || err?.message);
@@ -1925,13 +2029,16 @@ function App() {
     loginInFlightRef.current = true;
     setLoading(true);
     setError('');
+    authManager.cancelPendingRequests('Completing 2FA login');
     try {
       const res = await axios.post(`${API_BASE}/auth/login/2fa`, {
         tempToken: tempToken,
         code: formData.otp
       });
       if (res.data.success) {
-        await finalizeAuthenticatedSession(res.data.data);
+        await finalizeAuthenticatedSession(res.data.data, {
+          expectedIdentifier: pendingLoginIdentifierRef.current,
+        });
       } else {
         setError(res.data.message || 'Invalid 2FA code');
       }
@@ -2570,13 +2677,17 @@ function App() {
     loginInFlightRef.current = true;
     setLoading(true);
     setError('');
+    authManager.cancelPendingRequests('Completing 2FA recovery login');
     try {
       const res = await axios.post(`${API_BASE}/auth/login/2fa/verify-otp`, {
         tempToken,
         otp: formData.otp
       });
       if (res.data.success) {
-        await finalizeAuthenticatedSession(res.data.data, { isRecoveryFallback: true });
+        await finalizeAuthenticatedSession(res.data.data, {
+          isRecoveryFallback: true,
+          expectedIdentifier: pendingLoginIdentifierRef.current,
+        });
       } else {
         setError(res.data.message || 'Invalid recovery code');
       }
@@ -2762,15 +2873,57 @@ function App() {
   };
 
   const handleAddAccount = () => {
+    stashActiveSessionIfPresent();
     authManager.cancelPendingRequests('Adding another account');
     authManager.clearActiveSessionStorage();
     resetInMemoryUserState();
+    pendingLoginIdentifierRef.current = '';
     setError('');
     setShowAccountSwitcher(false);
     setView('login-email');
     setUseSavedAccount(false);
-    setFormData(prev => ({ ...prev, identifier: '', password: '' }));
+    setFormData(prev => ({ ...prev, identifier: '', password: '', otp: '' }));
     navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`);
+  };
+
+  const handleBackToDashboard = async () => {
+    const targetAccount =
+      previousActiveSessionRef.current ||
+      readStoredAccounts().find(hasValidOrRefreshableSession) ||
+      null;
+    if (!targetAccount) {
+      setView('login-email');
+      return;
+    }
+    previousActiveSessionRef.current = null;
+    await handleSelectAccount(targetAccount);
+  };
+
+  const handleRemoveAccount = (accountToRemove) => {
+    if (!accountToRemove) return;
+    const removedRefresh = accountToRemove.refreshToken;
+    if (removedRefresh) {
+      axios
+        .post(
+          `${API_BASE}/auth/logout`,
+          { refreshToken: removedRefresh },
+          { _skipAuthInterceptor: true }
+        )
+        .catch(() => {});
+    }
+    const updated = clearExpiredAccountInStorage(localStorage, accountToRemove, {
+      removeAccountEntry: true,
+    });
+    setAccounts(updated);
+    if (
+      previousActiveSessionRef.current &&
+      isSameAccountEntry(previousActiveSessionRef.current, accountToRemove)
+    ) {
+      previousActiveSessionRef.current = null;
+    }
+    if (accessToken && accessToken === accountToRemove.token) {
+      setAccessToken('');
+    }
   };
 
   if (view === 'legal-privacy' || view === 'legal-terms') {
@@ -2924,13 +3077,13 @@ function App() {
     businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, emailsLoaded, emailsLoading, error,
     expandedExternalSessionId, expandedSessionId, externalSessions, fetchAuthenticatorAccounts, fetchEmails,
     fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, fetchedGstins,
-    fetchingGstins, fetchingSignupGstins, formData, gstData, handleAddAccount, handleAddAuthenticatorAccount,
+    fetchingGstins, fetchingSignupGstins, formData, gstData, handleAddAccount, handleAddAuthenticatorAccount, handleBackToDashboard,
     handleBusinessTypeSelect, handleChangePassword, handleCreateAccountClick, handleCreateMailbox,
     handleDeleteAuthenticatorAccount, handleDisable2FA, handleEnable2FA, handleFetchGstins, handleFileChange,
     handleFinalSignupSubmit, handleForgotInModal, handleForgotPasswordClick, handleForgotPasswordClickWithEmail,
     handleForgotPasswordIdentifierSubmit, handleGoToMailSignup, handleInputChange, handleLogin, handleLogout,
     handleMailFormSubmit, handleMakePrimary, handleOnboardingSubmit, handleProcessQR,
-    handleProfileClick, handleRegisterProfile, handleResetPassword, handleRevokeExternalSession, handleRevokeSession,
+    handleProfileClick, handleRegisterProfile, handleRemoveAccount, handleResetPassword, handleRevokeExternalSession, handleRevokeSession,
     handleSelectAccount, handleSend2faRecoveryOtp, handleSendMobileOtp, handleSendOtp, handleSendParentOtp,
     handleSignOutAll, handleSwitchAccount, handleSwitchAccountSelection, handleUpdateRecovery, handleUseAnotherAccount, handleVerificationCallback, handleVerify2faRecoveryOtp,
     handleVerifyAndEnable2FA, handleCancel2FASetup, handleVerifyGst, handleVerifyLogin2fa, handleVerifyMobileOtp, handleVerifyOtp,

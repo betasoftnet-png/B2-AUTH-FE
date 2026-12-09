@@ -1,7 +1,7 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
-import { isTokenStrictlyExpired } from '../../services/authSession';
+import { isSameAccountEntry, isTokenStrictlyExpired, parseJwtClaims } from '../../services/authSession';
 import authLogo from '../../assets/auth2.png';
 import betaLogo from '../../assets/beta2.png';
 import cliksBusinessLogo from '../../assets/cliks-business.png';
@@ -29,7 +29,7 @@ const AccountSelection = () => {
     handleLogin, handleLogout, loading, handleAddAccount, handleRemoveAccount,
     formData, setFormData, handleInputChange, passwordForm, setPasswordForm,
     handleSelectAccount, useSavedAccount, setUseSavedAccount, handleSwitchAccount,
-    handleUseAnotherAccount, handleSwitchAccountSelection,
+    handleUseAnotherAccount, handleSwitchAccountSelection, handleBackToDashboard,
     showAccountSwitcher, setShowAccountSwitcher, handleCreateAccountClick,
     handleGoToMailSignup, handleForgotInModal, handleVerifyLogin2fa,
     manualAuthData, setManualAuthData, handleVerifyOtp, timeLeft,
@@ -72,8 +72,16 @@ const AccountSelection = () => {
               </header>
 
               <div className="account-list-premium">
-                {accounts.map((acc, index) => (
-                  <div key={acc.userData?.email || index} className="account-item-card" style={{ opacity: loading ? 0.7 : 1, pointerEvents: loading ? 'none' : 'auto' }}>
+                {accounts.map((acc, index) => {
+                  const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
+                  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+                  const isSignedIn = Boolean(
+                    acc.token &&
+                    !isTokenStrictlyExpired(acc.token) &&
+                    (accessToken === acc.token || (activeIdentity && isSameAccountEntry(acc, activeIdentity)))
+                  );
+                  return (
+                  <div key={acc.userData?.userId || acc.userData?.email || index} className="account-item-card" style={{ opacity: loading ? 0.7 : 1, pointerEvents: loading ? 'none' : 'auto' }}>
                     <div className="account-clickable" onClick={() => !loading && handleSelectAccount(acc)}>
                       <div className="account-avatar">
                         {acc.userData.firstName?.[0]}
@@ -81,25 +89,30 @@ const AccountSelection = () => {
                       <div className="account-info">
                         <div className="account-name">{acc.userData.firstName} {acc.userData.lastName}</div>
                         <div className="account-email">{acc.userData.email}</div>
-                        {accessToken === acc.token && acc.token && !isTokenStrictlyExpired(acc.token) && <span className="signed-in-tag">Signed in</span>}
+                        {isSignedIn && <span className="signed-in-tag">Signed in</span>}
                       </div>
                     </div>
                     <button className="remove-account-btn" title="Remove account" disabled={loading} onClick={(e) => {
                       e.stopPropagation();
-                      const updated = accounts.filter(a => a.userData.email !== acc.userData.email);
-                      setAccounts(updated);
-                      localStorage.setItem('bnx_accounts', JSON.stringify(updated));
-                      if (accessToken && accessToken === acc.token) {
-                        localStorage.removeItem('bnx_accessToken');
-                        localStorage.removeItem('bnx_refreshToken');
-                        localStorage.removeItem('bnx_userData');
-                        setAccessToken('');
+                      if (handleRemoveAccount) {
+                        handleRemoveAccount(acc);
+                      } else {
+                        const updated = accounts.filter(a => !isSameAccountEntry(a, acc));
+                        setAccounts(updated);
+                        localStorage.setItem('bnx_accounts', JSON.stringify(updated));
+                        if (accessToken && accessToken === acc.token) {
+                          localStorage.removeItem('bnx_accessToken');
+                          localStorage.removeItem('bnx_refreshToken');
+                          localStorage.removeItem('bnx_userData');
+                          setAccessToken('');
+                        }
                       }
                     }}>
                       <Trash2 size={14} />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
 
                 <button
                   className="add-account-action"
@@ -112,7 +125,7 @@ const AccountSelection = () => {
               </div>
 
               {(!clientId) && (
-                <button className="back-to-dash-btn" onClick={() => setView('dashboard')}>
+                <button className="back-to-dash-btn" onClick={() => (handleBackToDashboard ? handleBackToDashboard() : setView('dashboard'))}>
                   Back to Dashboard
                 </button>
               )}

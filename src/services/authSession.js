@@ -442,22 +442,95 @@ export const buildAccountTokenRedirectUrl = (redirectUri, token) => {
   }
 };
 
-const isSameAccountEntry = (entry, userData) => {
-  if (!entry?.userData || !userData) return false;
-  if (
-    entry.userData.userId !== undefined &&
-    entry.userData.userId !== null &&
-    userData.userId !== undefined &&
-    userData.userId !== null
-  ) {
-    return Number(entry.userData.userId) === Number(userData.userId);
+const resolveEntryUserId = (entryOrUser) => {
+  if (!entryOrUser) return null;
+  const userData = entryOrUser.userData || entryOrUser;
+  const direct = userData?.userId ?? userData?.id ?? null;
+  if (direct !== undefined && direct !== null && direct !== '') {
+    return Number(direct);
   }
-  const entryEmail = normalizeAccountEmail(entry.userData.email);
-  const targetEmail = normalizeAccountEmail(userData.email);
-  if (entryEmail && targetEmail) return entryEmail === targetEmail;
-  const entryUsername = normalizeAccountEmail(entry.userData.username);
-  const targetUsername = normalizeAccountEmail(userData.username);
+  if (entryOrUser.token) {
+    const claims = parseJwtClaims(entryOrUser.token);
+    if (claims?.userId !== undefined && claims?.userId !== null) {
+      return Number(claims.userId);
+    }
+  }
+  return null;
+};
+
+export const isSameAccountEntry = (entry, userData) => {
+  if (!entry || !userData) return false;
+  const targetUser = userData.userData || userData;
+  const entryUser = entry.userData || entry;
+  if (!entryUser || !targetUser) return false;
+
+  const entryId = resolveEntryUserId(entry);
+  const targetId = resolveEntryUserId(userData);
+  if (entryId !== null && targetId !== null && !Number.isNaN(entryId) && !Number.isNaN(targetId)) {
+    return entryId === targetId;
+  }
+
+  const entryEmail = normalizeAccountEmail(entryUser.email);
+  const targetEmail = normalizeAccountEmail(targetUser.email);
+  if (entryEmail && targetEmail) {
+    return entryEmail === targetEmail;
+  }
+  if (entryEmail || targetEmail) {
+    return false;
+  }
+
+  const entryUsername = normalizeAccountEmail(entryUser.username);
+  const targetUsername = normalizeAccountEmail(targetUser.username);
   return Boolean(entryUsername && targetUsername && entryUsername === targetUsername);
+};
+
+export const validateAuthenticatedIdentity = (
+  authData,
+  { expectedIdentifier = '', allAccounts = [] } = {}
+) => {
+  const token = authData?.accessToken || '';
+  const claims = parseJwtClaims(token);
+  if (!token || !claims || isTokenStrictlyExpired(token)) {
+    return { valid: false, reason: 'Authentication returned an invalid or expired token.' };
+  }
+
+  const userData = {
+    userId: authData?.userId ?? authData?.id ?? claims.userId ?? null,
+    email: authData?.email || '',
+    username: authData?.username || '',
+    mailboxes: Array.isArray(authData?.mailboxes) ? authData.mailboxes : [],
+  };
+
+  if (claims.userId !== undefined && claims.userId !== null && authData?.userId !== undefined && authData?.userId !== null) {
+    if (Number(claims.userId) !== Number(authData.userId)) {
+      return { valid: false, reason: 'Authenticated token userId does not match the returned user profile.' };
+    }
+  }
+
+  if (!doesTokenMatchAccount(token, userData, allAccounts)) {
+    return { valid: false, reason: 'Authenticated token identity does not match the user profile.' };
+  }
+
+  const cleanExpected = normalizeAccountEmail(expectedIdentifier);
+  if (cleanExpected && allAccounts.length > 0) {
+    const conflictingOther = allAccounts.find((other) => {
+      if (!other?.userData) return false;
+      if (isSameAccountEntry(other, userData)) return false;
+      const otherEmail = normalizeAccountEmail(other.userData.email);
+      const otherBoxes = Array.isArray(other.userData.mailboxes)
+        ? other.userData.mailboxes.map((m) => normalizeAccountEmail(m?.email))
+        : [];
+      return otherEmail === cleanExpected || otherBoxes.includes(cleanExpected);
+    });
+    if (conflictingOther) {
+      return {
+        valid: false,
+        reason: 'Authentication returned a different saved account instead of the requested account.',
+      };
+    }
+  }
+
+  return { valid: true, claims };
 };
 
 export const computeExpiryTimestamp = (token, expiresInSecondsOrMs) => {
@@ -599,6 +672,17 @@ export const clearExpiredAccountInStorage = (storage, accountOrUser, { removeAcc
     storage.removeItem(STORAGE_KEYS.ACCESS_TOKEN);
     storage.removeItem(STORAGE_KEYS.REFRESH_TOKEN);
     storage.removeItem(STORAGE_KEYS.USER_DATA);
+  }
+
+  const lastId = normalizeAccountEmail(storage.getItem(STORAGE_KEYS.LAST_IDENTIFIER));
+  const clearedEmail = normalizeAccountEmail(userData?.email);
+  if (lastId && clearedEmail && lastId === clearedEmail) {
+    const nextFallbackEmail = updatedAccounts.find((acc) => acc?.userData?.email && !isSameAccountEntry(acc, userData))?.userData?.email;
+    if (nextFallbackEmail) {
+      storage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, nextFallbackEmail);
+    } else {
+      storage.removeItem(STORAGE_KEYS.LAST_IDENTIFIER);
+    }
   }
 
   return updatedAccounts;
@@ -866,8 +950,11 @@ export function createAuthSessionManager({
         const nextRefreshToken = data.refreshToken || refreshTokenToUse;
         const activeUser = getActiveUserData();
         const shouldSetActive =
-          resolved.isActiveAccount ||
-          (activeUser && isSameAccountEntry({ userData: activeUser }, mergedUserData));
+          epoch === sessionEpoch &&
+          Boolean(
+            (activeUser && isSameAccountEntry({ userData: activeUser }, mergedUserData)) ||
+              (accountKey === '__active__' && resolved.isActiveAccount && activeUser)
+          );
 
         const updatedAccounts = upsertAccountInStorage(localStorageObj, {
           token: data.accessToken,
@@ -979,6 +1066,11 @@ export function createAuthSessionManager({
       }
 
       const profile = meRes.data.data || {};
+      if (candidateUser && (profile.userId != null || profile.id != null || profile.email)) {
+        if (!isSameAccountEntry({ userData: candidateUser, token: session.accessToken }, profile)) {
+          throw new SessionExpiredError('Verified session profile does not match the selected account.', 401);
+        }
+      }
       const mergedUser = candidateUser ? { ...candidateUser, ...profile } : profile;
       const latestAccount = findStoredAccount(localStorageObj, mergedUser);
       const latestToken =

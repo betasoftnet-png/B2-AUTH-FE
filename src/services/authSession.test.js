@@ -7,16 +7,20 @@ import {
   buildAuthorizeRedirectUrl,
   buildOAuthSearchString,
   classifyAuthRequestError,
+  clearExpiredAccountInStorage,
   createAuthSessionManager,
   doesTokenMatchAccount,
   formatSessionExpiredMessage,
   hasValidOrRefreshableSession,
   isCancelledError,
+  isSameAccountEntry,
   isTokenExpiredOrExpiringSoon,
   isTransientNetworkOrServerError,
   parseOAuthParams,
   pruneExpiredSessionsInStorage,
+  readStoredAccounts,
   upsertAccountInStorage,
+  validateAuthenticatedIdentity,
 } from './authSession.js';
 
 const createMemoryStorage = (initial = {}) => {
@@ -897,6 +901,137 @@ test('account selection clears cancelled refresh epoch, retries transient /users
     assert.equal(authorizeTokens[1].auth, `Bearer ${bobToken1}`);
     assert.equal(authorizeTokens[2].auth, `Bearer ${bobToken2}`);
     assert.equal(authorizeTokens[3].auth, `Bearer ${bobToken2}`);
+  } finally {
+    eject();
+  }
+});
+
+test('Add Another Account keeps A/B/C isolated, switches active session, validates identity, and isolates single-account logout', async () => {
+  const localStorage = createMemoryStorage();
+
+  const alice = { userId: 101, email: 'alice@bnxmail.com', username: 'alice', firstName: 'Alice', accountType: 'PERSONAL' };
+  const bob = { userId: 202, email: 'bob@bnxmail.com', username: 'bob', firstName: 'Bob', accountType: 'BUSINESS' };
+  const charlie = { userId: 303, email: 'alice@acme.com', username: 'alice', firstName: 'Charlie', accountType: 'BUSINESS' };
+
+  const tokenA = makeJwt({ sub: 'alice@bnxmail.com', userId: 101, expOffsetSec: 3600 });
+  const refreshA = makeJwt({ sub: 'alice@bnxmail.com', userId: 101, expOffsetSec: 86400 });
+  const tokenB = makeJwt({ sub: 'bob@bnxmail.com', userId: 202, expOffsetSec: 3600 });
+  const refreshB = makeJwt({ sub: 'bob@bnxmail.com', userId: 202, expOffsetSec: 86400 });
+  const tokenC = makeJwt({ sub: 'alice@acme.com', userId: 303, expOffsetSec: 3600 });
+  const refreshC = makeJwt({ sub: 'alice@acme.com', userId: 303, expOffsetSec: 86400 });
+
+  // 1. Login Account A
+  upsertAccountInStorage(localStorage, { token: tokenA, refreshToken: refreshA, userData: alice, setAsActive: true });
+  localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, alice.email);
+  assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), tokenA);
+
+  // 2. Identity validation catches mismatched userId vs JWT claims immediately
+  const claimMismatch = validateAuthenticatedIdentity(
+    { userId: 202, email: 'bob@bnxmail.com', username: 'bob', accessToken: tokenA },
+    { expectedIdentifier: 'bob@bnxmail.com', allAccounts: readStoredAccounts(localStorage) }
+  );
+  assert.equal(claimMismatch.valid, false);
+
+  // 3. Add Account B (preserves Account A without overwriting it)
+  const validB = validateAuthenticatedIdentity(
+    { userId: 202, email: 'bob@bnxmail.com', username: 'bob', accessToken: tokenB },
+    { expectedIdentifier: 'bob@bnxmail.com', allAccounts: readStoredAccounts(localStorage) }
+  );
+  assert.equal(validB.valid, true);
+  upsertAccountInStorage(localStorage, { token: tokenB, refreshToken: refreshB, userData: bob, setAsActive: true });
+  localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, bob.email);
+
+  let saved = readStoredAccounts(localStorage);
+  assert.equal(saved.length, 2);
+  assert.equal(saved[0].userData.email, bob.email);
+  assert.equal(saved[1].userData.email, alice.email);
+  assert.equal(saved[1].token, tokenA);
+  assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), tokenB);
+  assert.equal(JSON.parse(localStorage.getItem(STORAGE_KEYS.USER_DATA)).userId, 202);
+
+  // If Account B is requested again, stale Account A response MUST be rejected
+  const crossAccountConflict = validateAuthenticatedIdentity(
+    { userId: 101, email: 'alice@bnxmail.com', username: 'alice', accessToken: tokenA },
+    { expectedIdentifier: 'bob@bnxmail.com', allAccounts: saved }
+  );
+  assert.equal(crossAccountConflict.valid, false);
+
+  // 4. Add Account C (shares username 'alice' with Account A on another domain/userId — must NOT collide)
+  assert.equal(isSameAccountEntry({ userData: { email: 'alice@bnxmail.com', username: 'alice' } }, { email: 'alice@acme.com', username: 'alice' }), false);
+  upsertAccountInStorage(localStorage, { token: tokenC, refreshToken: refreshC, userData: charlie, setAsActive: true });
+  saved = readStoredAccounts(localStorage);
+  assert.equal(saved.length, 3);
+  assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), tokenC);
+
+  // 5. Switch between C -> A -> B and verify SSO authorization uses the selected account's token only
+  const client = axios.create({
+    adapter: async (config) => {
+      if (config.url.endsWith('/users/me')) {
+        const tok = config.headers.Authorization.replace('Bearer ', '');
+        const u = tok === tokenA ? alice : tok === tokenB ? bob : charlie;
+        return { status: 200, data: { success: true, data: u }, headers: {}, config };
+      }
+      if (config.url.endsWith('/oauth/authorize')) {
+        return {
+          status: 200,
+          data: { success: true, data: { code: `code-${config.headers.Authorization.slice(-8)}`, state: 'st' } },
+          headers: {},
+          config,
+        };
+      }
+      if (config.url.endsWith('/auth/refresh')) {
+        // Return a fresh Account A token while active user is cleared (simulating Add Another Account in progress)
+        const nextA = makeJwt({ sub: 'alice@bnxmail.com', userId: 101, expOffsetSec: 7200 });
+        return {
+          status: 200,
+          data: { success: true, data: { ...alice, accessToken: nextA, refreshToken: refreshA } },
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected URL: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    for (const [acc, expectedToken] of [
+      [{ token: tokenA, refreshToken: refreshA, userData: alice }, tokenA],
+      [{ token: tokenB, refreshToken: refreshB, userData: bob }, tokenB],
+      [{ token: tokenC, refreshToken: refreshC, userData: charlie }, tokenC],
+    ]) {
+      const verified = await manager.ensureValidAccessTokenForAccount(acc, { verifyWithBackend: true });
+      assert.equal(verified.accessToken, expectedToken);
+      const oauthRes = await manager.authorizeOAuth({
+        clientId: 'cliks-business',
+        redirectUri: 'https://cliks.beta-softnet.com/',
+        state: 's',
+        token: verified.accessToken,
+        refreshToken: acc.refreshToken,
+        userData: acc.userData,
+      });
+      assert.equal(oauthRes.code, `code-${expectedToken.slice(-8)}`);
+    }
+
+    // Clearing active session during Add Another Account must NOT let background refresh of A hijack active storage
+    manager.clearActiveSessionStorage();
+    await manager.refreshAccountSession('id:101', { failedToken: tokenA, refreshToken: refreshA, userData: alice });
+    assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), null);
+    assert.equal(localStorage.getItem(STORAGE_KEYS.USER_DATA), null);
+
+    // 6. Logging out of Account B removes only Account B, leaving Account A and Account C intact
+    const remaining = clearExpiredAccountInStorage(localStorage, { token: tokenB, userData: bob }, { removeAccountEntry: true });
+    assert.equal(remaining.length, 2);
+    assert.ok(remaining.some((a) => a.userData.userId === 101));
+    assert.ok(remaining.some((a) => a.userData.userId === 303));
+    assert.equal(remaining.some((a) => a.userData.userId === 202), false);
+    assert.notEqual(localStorage.getItem(STORAGE_KEYS.LAST_IDENTIFIER), bob.email);
   } finally {
     eject();
   }

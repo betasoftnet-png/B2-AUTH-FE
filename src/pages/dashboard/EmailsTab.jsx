@@ -2,6 +2,7 @@ import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
 import { resolvePrimaryAccountsForUser } from '../../services/primaryAccounts';
+import { isSameAccountEntry, parseJwtClaims } from '../../services/authSession';
 import {
   LayoutDashboard, Mail, ShieldCheck, Settings, Activity, LogOut,
   Smartphone, Monitor, Tablet, CheckCircle, AlertCircle, XCircle, Search, Building,
@@ -53,6 +54,11 @@ const EmailsTab = () => {
       }),
     [userEmails, profileData, accounts, accessToken, API_BASE]
   );
+
+  const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
+  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+  const isCurrentAccountCard = (account) =>
+    Boolean(account?.token === accessToken || (activeIdentity && isSameAccountEntry(account, activeIdentity)));
 
   const isPrimaryLoading = Boolean(emailsLoading || emailsLoaded === false);
 
@@ -131,10 +137,10 @@ const EmailsTab = () => {
               <div className="admin-accounts-list">
                 {accounts.filter(a => a.userData.accountType === 'BUSINESS').length > 0 ? (
                   accounts.filter(a => a.userData.accountType === 'BUSINESS').map(account => {
-                    const isCurrent = account.token === accessToken;
+                    const isCurrent = isCurrentAccountCard(account);
                     return (
                       <div
-                        key={account.userData.email}
+                        key={account.userData.userId || account.userData.email}
                         className={`admin-account-card ${isCurrent ? 'current-account' : ''}`}
                         onClick={() => !isCurrent && handleSwitchAccount(account)}
                       >
@@ -180,10 +186,10 @@ const EmailsTab = () => {
               <div className="admin-accounts-list">
                 {accounts.filter(a => a.userData.accountType === 'PERSONAL' || a.userData.accountType === 'PUBLIC').length > 0 ? (
                   accounts.filter(a => a.userData.accountType === 'PERSONAL' || a.userData.accountType === 'PUBLIC').map(account => {
-                    const isCurrent = account.token === accessToken;
+                    const isCurrent = isCurrentAccountCard(account);
                     return (
                       <div
-                        key={account.userData.email}
+                        key={account.userData.userId || account.userData.email}
                         className={`admin-account-card ${isCurrent ? 'current-account' : ''}`}
                         onClick={() => !isCurrent && handleSwitchAccount(account)}
                       >
@@ -229,10 +235,10 @@ const EmailsTab = () => {
               <div className="admin-accounts-list">
                 {accounts.filter(a => a.userData.accountType === 'CHILD').length > 0 ? (
                   accounts.filter(a => a.userData.accountType === 'CHILD').map(account => {
-                    const isCurrent = account.token === accessToken;
+                    const isCurrent = isCurrentAccountCard(account);
                     return (
                       <div
-                        key={account.userData.email}
+                        key={account.userData.userId || account.userData.email}
                         className={`admin-account-card ${isCurrent ? 'current-account' : ''}`}
                         onClick={() => !isCurrent && handleSwitchAccount(account)}
                       >
