@@ -232,7 +232,20 @@ function App() {
   const [externalSessions, setExternalSessions] = useState([]);
   const [expandedExternalSessionId, setExpandedExternalSessionId] = useState(null);
   const [accounts, setAccounts] = useState(() => JSON.parse(localStorage.getItem('bnx_accounts') || '[]'));
+  const [confirmedSignedInKeys, setConfirmedSignedInKeys] = useState([]);
   const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
+
+  const markAccountConfirmedSignedIn = (userOrKey) => {
+    const key = typeof userOrKey === 'string' ? userOrKey : getAccountKey(userOrKey);
+    if (!key) return;
+    setConfirmedSignedInKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  };
+
+  const unmarkAccountConfirmedSignedIn = (userOrKey) => {
+    const key = typeof userOrKey === 'string' ? userOrKey : getAccountKey(userOrKey);
+    if (!key) return;
+    setConfirmedSignedInKeys((prev) => prev.filter((item) => item !== key));
+  };
   const [useSavedAccount, setUseSavedAccount] = useState(!!localStorage.getItem('bnx_last_identifier'));
   const [dashboardTab, setDashboardTab] = useState('emails'); // emails, sessions, settings, activity
   const [show2faRecovery, setShow2faRecovery] = useState(false);
@@ -729,7 +742,47 @@ function App() {
           setAccessToken('');
         }
         setView('account-selection');
-        return;
+
+        const prevalidateOAuthAccounts = async () => {
+          const ordered = [...pruned.accounts].sort((a, b) =>
+            (a.token && a.token === storedToken ? -1 : b.token && b.token === storedToken ? 1 : 0)
+          );
+          for (const acc of ordered) {
+            if (cancelled || selectAccountInFlightRef.current) return;
+            const accKey = getAccountKey(acc);
+            if (!accKey) continue;
+            try {
+              const verified = await authManager.ensureValidAccessTokenForAccount(acc, {
+                verifyWithBackend: true,
+              });
+              if (cancelled) return;
+              setAccounts(readStoredAccounts());
+              if (verified?.accessToken && verified.accessToken === localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN)) {
+                setAccessToken(verified.accessToken);
+              }
+              markAccountConfirmedSignedIn(verified?.userData || accKey);
+            } catch (err) {
+              if (cancelled || isCancelledError(err)) return;
+              if (isGenuineAuthFailure(err)) {
+                unmarkAccountConfirmedSignedIn(accKey);
+                const remaining = readStoredAccounts();
+                setAccounts(remaining);
+                if (remaining.length === 0 && !selectAccountInFlightRef.current) {
+                  authManager.clearActiveSessionStorage();
+                  setAccessToken('');
+                  setUseSavedAccount(false);
+                  setError(SESSION_EXPIRED_MESSAGE);
+                  setView('login-email');
+                  return;
+                }
+              }
+            }
+          }
+        };
+        prevalidateOAuthAccounts();
+        return () => {
+          cancelled = true;
+        };
       }
 
       if (pruned.hadExpiredSession || (storedToken && storedUserRaw)) {
@@ -814,6 +867,7 @@ function App() {
             }
             const profile = meRes.data.data;
             const restoreKey = getAccountKey(profile);
+            markAccountConfirmedSignedIn(restoreKey);
             setProfileData(profile);
             syncAuthenticatedAccountMetadata(latestToken, { emails: fetchedEmailsList, profile });
             setFormData(prev => ({
@@ -1681,6 +1735,7 @@ function App() {
       accessTokenExpiresIn: authData.accessTokenExpiresIn,
       refreshTokenExpiresIn: authData.refreshTokenExpiresIn,
     });
+    markAccountConfirmedSignedIn(resolvedAccountKey);
     setAccessToken(token);
 
     const isB2AuthFlow =
@@ -1809,6 +1864,7 @@ function App() {
       const activeToken = validSession.accessToken;
       const activeRefresh = validSession.refreshToken;
       const resolvedUser = validSession.userData || userData;
+      markAccountConfirmedSignedIn(resolvedUser);
 
       if (resolvedUser?.email) {
         localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, resolvedUser.email);
@@ -1861,6 +1917,7 @@ function App() {
         authManager.cancelPendingRequests('Session expired during account selection');
         authManager.clearActiveSessionStorage();
         resetInMemoryUserState();
+        unmarkAccountConfirmedSignedIn(userData);
         const updated = clearExpiredAccountInStorage(localStorage, userData, { removeAccountEntry: true });
         setAccounts(updated);
         if (userData?.email) {
@@ -2800,6 +2857,7 @@ function App() {
     localStorage.removeItem(STORAGE_KEYS.LAST_IDENTIFIER);
     resetInMemoryUserState();
     setAccounts([]);
+    setConfirmedSignedInKeys([]);
     setUseSavedAccount(false);
     setError('');
     setView('login-email');
@@ -2914,6 +2972,7 @@ function App() {
     const updated = clearExpiredAccountInStorage(localStorage, accountToRemove, {
       removeAccountEntry: true,
     });
+    unmarkAccountConfirmedSignedIn(accountToRemove);
     setAccounts(updated);
     if (
       previousActiveSessionRef.current &&
@@ -3073,7 +3132,7 @@ function App() {
 
 
   const contextValue = {
-    AuthenticatorCode, PasswordRequirements, API_BASE, accessToken, accounts, addAuthMode, authenticatorAccounts,
+    AuthenticatorCode, PasswordRequirements, API_BASE, accessToken, accounts, confirmedSignedInKeys, addAuthMode, authenticatorAccounts,
     businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, emailsLoaded, emailsLoading, error,
     expandedExternalSessionId, expandedSessionId, externalSessions, fetchAuthenticatorAccounts, fetchEmails,
     fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, fetchedGstins,

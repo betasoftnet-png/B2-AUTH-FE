@@ -1,7 +1,7 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAppContext } from '../../context/AppContext';
-import { isSameAccountEntry, isTokenStrictlyExpired, parseJwtClaims } from '../../services/authSession';
+import { getAccountKey, isSameAccountEntry, isTokenStrictlyExpired } from '../../services/authSession';
 import authLogo from '../../assets/auth2.png';
 import betaLogo from '../../assets/beta2.png';
 import cliksBusinessLogo from '../../assets/cliks-business.png';
@@ -25,7 +25,7 @@ import {
 const AccountSelection = () => {
 
   const {
-    view, setView, customAlert, setCustomAlert, accounts, setAccounts,
+    view, setView, customAlert, setCustomAlert, accounts, setAccounts, confirmedSignedInKeys,
     handleLogin, handleLogout, loading, handleAddAccount, handleRemoveAccount,
     formData, setFormData, handleInputChange, passwordForm, setPasswordForm,
     handleSelectAccount, useSavedAccount, setUseSavedAccount, handleSwitchAccount,
@@ -73,12 +73,13 @@ const AccountSelection = () => {
 
               <div className="account-list-premium">
                 {accounts.map((acc, index) => {
-                  const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
-                  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
+                  const accKey = getAccountKey(acc);
                   const isSignedIn = Boolean(
                     acc.token &&
                     !isTokenStrictlyExpired(acc.token) &&
-                    (accessToken === acc.token || (activeIdentity && isSameAccountEntry(acc, activeIdentity)))
+                    Array.isArray(confirmedSignedInKeys) &&
+                    accKey &&
+                    confirmedSignedInKeys.includes(accKey)
                   );
                   return (
                   <div key={acc.userData?.userId || acc.userData?.email || index} className="account-item-card" style={{ opacity: loading ? 0.7 : 1, pointerEvents: loading ? 'none' : 'auto' }}>

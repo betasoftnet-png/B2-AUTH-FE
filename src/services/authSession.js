@@ -715,6 +715,52 @@ export class SessionExpiredError extends Error {
 }
 
 const REQUEST_TIMEOUT_MS = 15000;
+const REFRESH_RETRY_DELAY_MS = 150;
+
+const setAuthorizationHeader = (config, token) => {
+  config.headers = config.headers || {};
+  if (typeof config.headers.set === 'function') {
+    config.headers.delete?.('authorization');
+    config.headers.set('Authorization', `Bearer ${token}`);
+  } else {
+    delete config.headers.authorization;
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+};
+
+const clearAuthorizationHeader = (config) => {
+  if (!config?.headers) return;
+  if (typeof config.headers.delete === 'function') {
+    config.headers.delete('Authorization');
+    config.headers.delete('authorization');
+  } else {
+    delete config.headers.Authorization;
+    delete config.headers.authorization;
+  }
+};
+
+const waitWithAbort = (ms, signal) => {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new axios.CanceledError('Aborted during retry delay'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new axios.CanceledError('Aborted during retry delay'));
+    };
+    const cleanup = () => {
+      signal?.removeEventListener?.('abort', onAbort);
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+};
 
 export function createAuthSessionManager({
   axiosInstance = axios,
@@ -722,6 +768,7 @@ export function createAuthSessionManager({
   localStorageObj = typeof window !== 'undefined' ? window.localStorage : null,
   sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null,
   requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  refreshRetryDelayMs = REFRESH_RETRY_DELAY_MS,
   onSessionUpdated = null,
   onSessionExpired = null,
 } = {}) {
@@ -908,8 +955,8 @@ export function createAuthSessionManager({
         throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
       }
 
-      try {
-        const res = await axiosInstance.post(
+      const performRefreshCall = () =>
+        axiosInstance.post(
           `${apiBase}/auth/refresh`,
           { refreshToken: refreshTokenToUse },
           {
@@ -919,6 +966,40 @@ export function createAuthSessionManager({
             signal: abortController.signal,
           }
         );
+
+      try {
+        let res;
+        try {
+          res = await performRefreshCall();
+        } catch (firstErr) {
+          if (isCancelledError(firstErr) || epoch !== sessionEpoch || !isTransientNetworkOrServerError(firstErr)) {
+            throw firstErr;
+          }
+
+          // Re-check if another tab already refreshed and persisted a newer valid token
+          const latestAfterFirst = resolveAccountCredentials(accountKey);
+          const accountsSnapshot = readStoredAccounts(localStorageObj);
+          if (
+            latestAfterFirst.token &&
+            latestAfterFirst.token !== failedToken &&
+            !isTokenExpiredOrExpiringSoon(latestAfterFirst.token, 15000) &&
+            (!userData || doesTokenMatchAccount(latestAfterFirst.token, userData, accountsSnapshot))
+          ) {
+            return {
+              accessToken: latestAfterFirst.token,
+              refreshToken: latestAfterFirst.refreshToken || refreshTokenToUse,
+              userData: latestAfterFirst.userData || userData,
+              accountKey: latestAfterFirst.accountKey || accountKey,
+              accounts: accountsSnapshot,
+            };
+          }
+
+          await waitWithAbort(refreshRetryDelayMs, abortController.signal);
+          if (epoch !== sessionEpoch) {
+            throw new axios.CanceledError('Account changed before refresh retry');
+          }
+          res = await performRefreshCall();
+        }
 
         if (epoch !== sessionEpoch) {
           throw new axios.CanceledError('Account changed during token refresh');
@@ -1184,9 +1265,16 @@ export function createAuthSessionManager({
         throw new SessionExpiredError('Please sign in before authorizing.', 401);
       }
 
-      const validSession = await ensureValidAccessTokenForAccount(targetAccount);
+      let validSession = await ensureValidAccessTokenForAccount(targetAccount);
       if (requestEpoch !== sessionEpoch) {
         throw new axios.CanceledError('Account switched before authorization');
+      }
+
+      if (!validSession?.accessToken || isTokenStrictlyExpired(validSession.accessToken)) {
+        validSession = await ensureValidAccessTokenForAccount(targetAccount, { forceRefresh: true });
+        if (requestEpoch !== sessionEpoch) {
+          throw new axios.CanceledError('Account switched during authorization refresh');
+        }
       }
 
       const storedAccounts = readStoredAccounts(localStorageObj);
@@ -1260,8 +1348,7 @@ export function createAuthSessionManager({
         const isPublic = isPublicAuthEndpoint(config.url);
         if (isPublic) {
           if (config.headers && !config._keepExplicitAuthHeader) {
-            delete config.headers.Authorization;
-            delete config.headers.authorization;
+            clearAuthorizationHeader(config);
           }
           config._sessionEpoch = config._sessionEpoch ?? sessionEpoch;
           config.signal = composeAbortSignals(config.signal, abortController.signal);
@@ -1296,8 +1383,7 @@ export function createAuthSessionManager({
             !isTokenExpiredOrExpiringSoon(resolved.token, 15000) &&
             (!resolved.userData || doesTokenMatchAccount(resolved.token, resolved.userData, storedAccounts))
           ) {
-            config.headers = config.headers || {};
-            config.headers.Authorization = `Bearer ${resolved.token}`;
+            setAuthorizationHeader(config, resolved.token);
             return config;
           }
 
@@ -1323,8 +1409,7 @@ export function createAuthSessionManager({
               failedToken: bearerToken,
               epoch: config._sessionEpoch,
             });
-            config.headers = config.headers || {};
-            config.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+            setAuthorizationHeader(config, refreshed.accessToken);
           } catch (refreshErr) {
             if (!isCancelledError(refreshErr) && isGenuineAuthFailure(refreshErr)) {
               if (
@@ -1393,8 +1478,7 @@ export function createAuthSessionManager({
             !isTokenExpiredOrExpiringSoon(resolved.token, 5000) &&
             (!resolved.userData || doesTokenMatchAccount(resolved.token, resolved.userData, readStoredAccounts(localStorageObj)))
           ) {
-            config.headers = config.headers || {};
-            config.headers.Authorization = `Bearer ${resolved.token}`;
+            setAuthorizationHeader(config, resolved.token);
             return axiosInstance(config);
           }
 
@@ -1421,8 +1505,7 @@ export function createAuthSessionManager({
               return Promise.reject(new axios.CanceledError('Account switched after token refresh'));
             }
 
-            config.headers = config.headers || {};
-            config.headers.Authorization = `Bearer ${refreshed.accessToken}`;
+            setAuthorizationHeader(config, refreshed.accessToken);
             return axiosInstance(config);
           } catch (refreshErr) {
             if (isCancelledError(refreshErr)) {

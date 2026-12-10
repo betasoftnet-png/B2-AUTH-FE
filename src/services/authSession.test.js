@@ -1036,3 +1036,119 @@ test('Add Another Account keeps A/B/C isolated, switches active session, validat
     eject();
   }
 });
+
+test('first-attempt SSO recovers when /users/me returns 401 and initial /auth/refresh transiently returns 500', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 401, email: 'alice@bnxmail.com', username: 'alice', accountType: 'BUSINESS' };
+  // Stale access token still looks valid locally (>30s), but backend rejects it with 401 TOKEN_EXPIRED
+  const staleServerExpiredToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 401, expOffsetSec: 600 });
+  const freshToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 401, expOffsetSec: 3600 });
+  const validRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 401, expOffsetSec: 86400 });
+
+  upsertAccountInStorage(localStorage, {
+    token: staleServerExpiredToken,
+    refreshToken: validRefresh,
+    userData: alice,
+  });
+
+  let meCalls = 0;
+  let refreshCalls = 0;
+  let authorizeAuthHeader = '';
+
+  const client = axios.create({
+    adapter: async (config) => {
+      if (config.url.endsWith('/users/me')) {
+        meCalls += 1;
+        const authHeader = config.headers?.Authorization || config.headers?.authorization;
+        if (authHeader === `Bearer ${staleServerExpiredToken}`) {
+          const err = new Error('Unauthorized');
+          err.config = config;
+          err.response = {
+            status: 401,
+            data: { success: false, errorCode: 'TOKEN_EXPIRED', message: 'Access token expired' },
+          };
+          throw err;
+        }
+        assert.equal(authHeader, `Bearer ${freshToken}`);
+        assert.equal(config.headers?.authorization, undefined);
+        return { status: 200, data: { success: true, data: alice }, headers: {}, config };
+      }
+
+      if (config.url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        if (refreshCalls === 1) {
+          const err = new Error('Temporary server error during token refresh');
+          err.config = config;
+          err.response = {
+            status: 500,
+            data: {
+              success: false,
+              data: 'REFRESH_TEMPORARY_ERROR',
+              message: 'Temporary server error during token refresh. Please try again.',
+            },
+          };
+          throw err;
+        }
+        return {
+          status: 200,
+          data: { success: true, data: { ...alice, accessToken: freshToken, refreshToken: validRefresh } },
+          headers: {},
+          config,
+        };
+      }
+
+      if (config.url.endsWith('/oauth/authorize')) {
+        authorizeAuthHeader = config.headers?.Authorization || config.headers?.authorization || '';
+        return {
+          status: 200,
+          data: { success: true, data: { code: 'first-attempt-code', state: 'st-cliks' } },
+          headers: {},
+          config,
+        };
+      }
+
+      throw new Error(`Unexpected URL: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+    refreshRetryDelayMs: 0,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    // Run two concurrent session checks for Alice -> must share single-flight refresh & bounded 1 retry
+    const [session1, session2] = await Promise.all([
+      manager.ensureValidAccessTokenForAccount(
+        { token: staleServerExpiredToken, refreshToken: validRefresh, userData: alice },
+        { verifyWithBackend: true }
+      ),
+      manager.ensureValidAccessTokenForAccount(
+        { token: staleServerExpiredToken, refreshToken: validRefresh, userData: alice },
+        { verifyWithBackend: true }
+      ),
+    ]);
+
+    assert.equal(session1.accessToken, freshToken);
+    assert.equal(session2.accessToken, freshToken);
+    assert.equal(refreshCalls, 2); // 1 initial 500 + 1 single-flight retry
+    assert.equal(meCalls, 4); // 2 initial 401s + 2 retries with freshToken
+
+    const authResult = await manager.authorizeOAuth({
+      clientId: 'cliks-business',
+      redirectUri: 'https://cliks.beta-softnet.com/',
+      state: 'st-cliks',
+      token: session1.accessToken,
+      refreshToken: session1.refreshToken,
+      userData: session1.userData,
+    });
+    assert.equal(authResult.code, 'first-attempt-code');
+    assert.equal(authorizeAuthHeader, `Bearer ${freshToken}`);
+    assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), freshToken);
+  } finally {
+    eject();
+  }
+});
