@@ -78,6 +78,7 @@ import {
   parseOAuthParams,
   pruneExpiredSessionsInStorage,
   readStoredAccounts,
+  resolveClientAccountRestriction,
   saveOAuthParamsToSession,
   upsertAccountInStorage,
   validateAuthenticatedIdentity,
@@ -218,7 +219,13 @@ function App() {
   const [clientId, setClientId] = useState(() => oauthParams.clientId || '');
   const [redirectUri, setRedirectUri] = useState(() => oauthParams.redirectUri || '');
   const [state, setState] = useState(() => oauthParams.state || '');
-  const [registrationMode, setRegistrationMode] = useState(() => oauthParams.registrationMode || ''); // business, child, public
+  const [registrationMode, setRegistrationMode] = useState(() =>
+    resolveClientAccountRestriction({
+      clientId: oauthParams.clientId || '',
+      urlRegistrationMode: oauthParams.registrationMode || '',
+    })
+  ); // business, child, public
+  const [oauthClientConfig, setOauthClientConfig] = useState(null);
   const oauthParamsRef = useRef(oauthParams);
   useEffect(() => {
     const next = {
@@ -514,6 +521,10 @@ function App() {
     setOnboardingStep(1);
 
     const currentOAuth = oauthParamsRef.current;
+    if (!currentOAuth?.clientId) {
+      setOauthClientConfig(null);
+      setRegistrationMode('');
+    }
     const search = buildOAuthSearchString(currentOAuth);
     const currentAccounts = readStoredAccounts();
     setAccounts(currentAccounts);
@@ -768,7 +779,29 @@ function App() {
     setClientId(parsedOAuth.clientId);
     setRedirectUri(parsedOAuth.redirectUri);
     setState(parsedOAuth.state);
-    setRegistrationMode(parsedOAuth.registrationMode);
+    setRegistrationMode(
+      resolveClientAccountRestriction({
+        clientConfig: oauthClientConfig,
+        clientId: parsedOAuth.clientId,
+        urlRegistrationMode: parsedOAuth.registrationMode,
+      })
+    );
+
+    if (parsedOAuth.clientId) {
+      authManager.fetchOAuthClientConfig(parsedOAuth.clientId).then((trustedCfg) => {
+        if (cancelled) return;
+        setOauthClientConfig(trustedCfg);
+        setRegistrationMode(
+          resolveClientAccountRestriction({
+            clientConfig: trustedCfg,
+            clientId: parsedOAuth.clientId,
+            urlRegistrationMode: parsedOAuth.registrationMode,
+          })
+        );
+      });
+    } else {
+      setOauthClientConfig(null);
+    }
 
     // Session Restoration Logic
     const storedToken = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
@@ -1800,12 +1833,29 @@ function App() {
     }
   };
 
+  const resolveTrustedClientRestriction = async (targetClientId, fallbackUrlMode = '') => {
+    const cleanId = typeof targetClientId === 'string' ? targetClientId.trim() : '';
+    let trustedCfg = oauthClientConfig;
+    if (cleanId && (!trustedCfg || trustedCfg.clientId !== cleanId)) {
+      trustedCfg = await authManager.fetchOAuthClientConfig(cleanId);
+      if (trustedCfg) {
+        setOauthClientConfig(trustedCfg);
+      }
+    }
+    const resolved = resolveClientAccountRestriction({
+      clientConfig: trustedCfg,
+      clientId: cleanId,
+      urlRegistrationMode: fallbackUrlMode,
+    });
+    setRegistrationMode(resolved);
+    return resolved;
+  };
+
   const finalizeAuthenticatedSession = async (authData, { isRecoveryFallback = false, expectedIdentifier = '' } = {}) => {
     const token = authData?.accessToken;
     const refreshToken = authData?.refreshToken || '';
     const userAccountType = authData?.accountType;
     const currentOAuth = oauthParamsRef.current;
-    const activeRegistrationMode = currentOAuth.registrationMode || registrationMode;
     const activeClientId = currentOAuth.clientId || clientId;
     const activeRedirectUri = currentOAuth.redirectUri || redirectUri;
     const activeState = currentOAuth.state ?? state;
@@ -1825,15 +1875,26 @@ function App() {
       return false;
     }
 
-    if (activeRegistrationMode === 'business' && userAccountType !== 'BUSINESS') {
+    const activeRestriction = await resolveTrustedClientRestriction(
+      activeClientId,
+      currentOAuth.registrationMode || registrationMode
+    );
+
+    if (activeRestriction === 'business' && userAccountType !== 'BUSINESS') {
       setError('This application requires a Business account.');
       return false;
     }
 
-    if (activeRegistrationMode === 'child' && userAccountType !== 'CHILD') {
+    if (activeRestriction === 'child' && userAccountType !== 'CHILD') {
       setError('This application is restricted to Child accounts.');
       return false;
     }
+
+    const displayName = [authData.firstName, authData.lastName].filter(Boolean).join(' ').trim()
+      || authData.fullName
+      || authData.name
+      || authData.username
+      || '';
 
     const accountUserData = {
       userId: authData.userId ?? identityCheck.claims?.userId ?? null,
@@ -1841,6 +1902,8 @@ function App() {
       username: authData.username,
       firstName: authData.firstName,
       lastName: authData.lastName,
+      fullName: authData.fullName || displayName,
+      name: authData.name || displayName,
       accountType: authData.accountType,
       isPrimary: resolvePrimaryStatusFromApi(authData, []),
       role: authData.role,
@@ -2044,24 +2107,11 @@ function App() {
 
     const { userData } = account;
     const currentOAuth = oauthParamsRef.current;
-    const activeRegistrationMode = currentOAuth.registrationMode || registrationMode;
     const activeClientId = currentOAuth.clientId || clientId;
     const activeRedirectUri = currentOAuth.redirectUri || redirectUri;
     const activeState = currentOAuth.state ?? state;
 
     setError('');
-
-    // Check if the application requires a business or child account
-    if (activeRegistrationMode === 'business' && userData.accountType !== 'BUSINESS') {
-      setError('This application requires a Business account.');
-      return;
-    }
-
-    if (activeRegistrationMode === 'child' && userData.accountType !== 'CHILD') {
-      setError('This application is restricted to Child accounts.');
-      return;
-    }
-
     selectAccountInFlightRef.current = true;
     setLoading(true);
 
@@ -2070,6 +2120,24 @@ function App() {
     const selectEpoch = authManager.getSessionEpoch();
 
     try {
+      const activeRestriction = await resolveTrustedClientRestriction(
+        activeClientId,
+        currentOAuth.registrationMode || registrationMode
+      );
+      if (selectEpoch !== authManager.getSessionEpoch()) {
+        return;
+      }
+
+      if (activeRestriction === 'business' && userData.accountType && userData.accountType !== 'BUSINESS') {
+        setError('This application requires a Business account.');
+        return;
+      }
+
+      if (activeRestriction === 'child' && userData.accountType && userData.accountType !== 'CHILD') {
+        setError('This application is restricted to Child accounts.');
+        return;
+      }
+
       const validSession = await authManager.ensureValidAccessTokenForAccount(account, {
         verifyWithBackend: true,
       });
@@ -2080,6 +2148,20 @@ function App() {
       const activeToken = validSession.accessToken;
       const activeRefresh = validSession.refreshToken;
       const resolvedUser = validSession.userData || userData;
+      if (Array.isArray(validSession.accounts)) {
+        setAccounts(validSession.accounts);
+      }
+
+      if (activeRestriction === 'business' && resolvedUser.accountType !== 'BUSINESS') {
+        setError('This application requires a Business account.');
+        return;
+      }
+
+      if (activeRestriction === 'child' && resolvedUser.accountType !== 'CHILD') {
+        setError('This application is restricted to Child accounts.');
+        return;
+      }
+
       const selectedKey = getAccountKey(resolvedUser) || validSession.accountKey;
       markAccountConfirmedSignedIn(selectedKey);
 
@@ -3401,7 +3483,7 @@ function App() {
     handleVerifyPan, handleVerifyParentOtp, isEditingRecovery, language, leaveLegalPage, loading, manualAuthData,
     mobileOtpStep, normalizeIdentifier, oauthParams, onboardingData, onboardingStep, panData,
     parentOtpSent, parseUserAgent, passwordForm, primaryBusinessData, primaryBusinessStep, profileData,
-    recoveryInfo, recoveryOptions, redirectUri, registrationMode, resetSignupForm, saveAccount, selectedRecoveryMethod,
+    recoveryInfo, recoveryOptions, redirectUri, registrationMode, oauthClientConfig, resetSignupForm, saveAccount, selectedRecoveryMethod,
     sessions, setAccessToken, setAccounts, setAddAuthMode, setAuthenticatorAccounts, setBusinessSignupType,
     setBusinessTypeData, setClientId, setCustomAlert, setDashboardTab, setError, setExpandedExternalSessionId,
     setExpandedSessionId, setExternalSessions, setFetchedGstins, setFetchingGstins, setFetchingSignupGstins,

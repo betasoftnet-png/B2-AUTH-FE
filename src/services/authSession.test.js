@@ -19,6 +19,7 @@ import {
   parseOAuthParams,
   pruneExpiredSessionsInStorage,
   readStoredAccounts,
+  resolveClientAccountRestriction,
   upsertAccountInStorage,
   validateAuthenticatedIdentity,
 } from './authSession.js';
@@ -1244,6 +1245,160 @@ test('fresh login does not reuse stale refresh tokens and stale 401s never inval
     );
     assert.equal(expiredCallbackCount, 1);
     assert.equal(expiredTokens[0], freshToken);
+  } finally {
+    eject();
+  }
+});
+
+test('trusted backend client config isolates cliks-app personal accounts from cliks-business restrictions and updates selected account profile', async () => {
+  // 1. Trusted backend config for cliks-app overrides untrusted ?mode=business URL parameter
+  assert.equal(
+    resolveClientAccountRestriction({
+      clientConfig: { clientId: 'cliks-app', appName: 'Cliks', requiredAccountType: null, requiresBusinessAccount: false },
+      clientId: 'cliks-app',
+      urlRegistrationMode: 'business',
+    }),
+    ''
+  );
+  // 2. Trusted backend config for cliks-business enforces business even if URL omits mode
+  assert.equal(
+    resolveClientAccountRestriction({
+      clientConfig: { clientId: 'cliks-business', appName: 'Cliks Business', requiredAccountType: 'BUSINESS', requiresBusinessAccount: true },
+      clientId: 'cliks-business',
+      urlRegistrationMode: '',
+    }),
+    'business'
+  );
+  // 3. Even before async client config resolves, cliks-app never inherits untrusted business mode
+  assert.equal(
+    resolveClientAccountRestriction({
+      clientConfig: null,
+      clientId: 'cliks-app',
+      urlRegistrationMode: 'business',
+    }),
+    ''
+  );
+
+  const localStorage = createMemoryStorage();
+  const accountA = { userId: 201, email: 'alice@bnxmail.com', username: 'alice', firstName: 'Alice', accountType: 'PUBLIC' };
+  const partialAccountB = { userId: 202, email: 'bob@bnxmail.com', username: 'bob', accountType: 'PUBLIC' };
+  const fullProfileB = {
+    userId: 202,
+    id: 202,
+    email: 'bob@bnxmail.com',
+    username: 'bob',
+    firstName: 'Bob',
+    lastName: 'Kapoor',
+    name: 'Bob Kapoor',
+    fullName: 'Bob Kapoor',
+    accountType: 'PUBLIC',
+  };
+
+  const tokenA = makeJwt({ sub: 'alice@bnxmail.com', userId: 201, expOffsetSec: 3600 });
+  const tokenB = makeJwt({ sub: 'bob@bnxmail.com', userId: 202, expOffsetSec: 3600 });
+  const refreshA = makeJwt({ sub: 'alice@bnxmail.com', userId: 201, expOffsetSec: 86400 });
+  const refreshB = makeJwt({ sub: 'bob@bnxmail.com', userId: 202, expOffsetSec: 86400 });
+
+  upsertAccountInStorage(localStorage, { token: tokenA, refreshToken: refreshA, userData: accountA, setAsActive: true });
+  upsertAccountInStorage(localStorage, { token: tokenB, refreshToken: refreshB, userData: partialAccountB, setAsActive: false });
+
+  let authorizeBody = null;
+  let authorizeAuth = '';
+
+  const client = axios.create({
+    adapter: async (config) => {
+      if (config.url.endsWith('/oauth/client/cliks-app')) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            data: { clientId: 'cliks-app', appName: 'Cliks', requiredAccountType: null, requiresBusinessAccount: false },
+          },
+          headers: {},
+          config,
+        };
+      }
+      if (config.url.endsWith('/users/me')) {
+        assert.equal(config.headers?.Authorization, `Bearer ${tokenB}`);
+        return { status: 200, data: { success: true, data: fullProfileB }, headers: {}, config };
+      }
+      if (config.url.endsWith('/oauth/authorize')) {
+        authorizeAuth = config.headers?.Authorization || '';
+        authorizeBody = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
+        if (authorizeBody.clientId === 'cliks-business') {
+          const err = new Error('Forbidden');
+          err.config = config;
+          err.response = {
+            status: 403,
+            data: { success: false, errorCode: 'ACCOUNT_TYPE_REQUIRED', message: 'This application requires a Business account.' },
+          };
+          throw err;
+        }
+        return {
+          status: 200,
+          data: { success: true, data: { code: 'cliks-code-bob', state: authorizeBody.state } },
+          headers: {},
+          config,
+        };
+      }
+      throw new Error(`Unexpected URL: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    const trustedCfg = await manager.fetchOAuthClientConfig('cliks-app');
+    assert.equal(trustedCfg.appName, 'Cliks');
+    assert.equal(resolveClientAccountRestriction({ clientConfig: trustedCfg, clientId: 'cliks-app', urlRegistrationMode: 'business' }), '');
+
+    const validB = await manager.ensureValidAccessTokenForAccount(
+      { token: tokenB, refreshToken: refreshB, userData: partialAccountB },
+      { verifyWithBackend: true }
+    );
+    assert.equal(validB.userData.name, 'Bob Kapoor');
+    assert.equal(validB.userData.email, 'bob@bnxmail.com');
+
+    // Persisted account B in storage now has full profile details while Account A stays untouched
+    const storedAfter = readStoredAccounts(localStorage);
+    const storedB = storedAfter.find((a) => a.userData.userId === 202);
+    const storedA = storedAfter.find((a) => a.userData.userId === 201);
+    assert.equal(storedB.userData.fullName, 'Bob Kapoor');
+    assert.equal(storedA.userData.email, 'alice@bnxmail.com');
+    assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), tokenA);
+
+    const authRes = await manager.authorizeOAuth({
+      clientId: 'cliks-app',
+      redirectUri: 'https://cliks.beta-softnet.com/auth',
+      state: 'add-account-bob',
+      token: validB.accessToken,
+      refreshToken: validB.refreshToken,
+      userData: validB.userData,
+    });
+    assert.equal(authorizeAuth, `Bearer ${tokenB}`);
+    assert.equal(authorizeBody.expectedUserId, 202);
+    assert.equal(authorizeBody.expectedEmail, 'bob@bnxmail.com');
+    assert.equal(authRes.code, 'cliks-code-bob');
+
+    // Selecting Cliks Business for Personal Account B rejects 403 cleanly without wiping stored accounts
+    await assert.rejects(
+      () =>
+        manager.authorizeOAuth({
+          clientId: 'cliks-business',
+          redirectUri: 'https://cliksbusiness.com/',
+          state: 'biz-check',
+          token: validB.accessToken,
+          refreshToken: validB.refreshToken,
+          userData: validB.userData,
+        }),
+      (err) => err?.response?.status === 403
+    );
+    assert.equal(readStoredAccounts(localStorage).length, 2);
   } finally {
     eject();
   }

@@ -25,6 +25,7 @@ const PUBLIC_AUTH_PATH_PREFIXES = [
   '/auth/fetch-gstins',
   '/auth/system-status',
   '/auth/appeal',
+  '/oauth/client/',
   '/verification/status/',
 ];
 
@@ -335,6 +336,38 @@ export const emptyOAuthParams = () => ({
   nonce: '',
   prompt: '',
 });
+
+export const resolveClientAccountRestriction = ({
+  clientConfig = null,
+  clientId = '',
+  urlRegistrationMode = '',
+} = {}) => {
+  const cleanClientId = typeof clientId === 'string' ? clientId.trim() : '';
+  if (clientConfig && (!cleanClientId || clientConfig.clientId === cleanClientId)) {
+    const required = typeof clientConfig.requiredAccountType === 'string'
+      ? clientConfig.requiredAccountType.trim().toLowerCase()
+      : '';
+    if (required === 'business' || clientConfig.requiresBusinessAccount === true) {
+      return 'business';
+    }
+    if (required === 'child') {
+      return 'child';
+    }
+    return '';
+  }
+
+  // Never trust untrusted URL query parameters (e.g. ?mode=business) for OAuth clients
+  if (cleanClientId) {
+    return cleanClientId === 'cliks-business' ? 'business' : '';
+  }
+
+  const normalizedMode = typeof urlRegistrationMode === 'string'
+    ? urlRegistrationMode.trim().toLowerCase()
+    : '';
+  return normalizedMode === 'business' || normalizedMode === 'child' || normalizedMode === 'public'
+    ? normalizedMode
+    : '';
+};
 
 export const saveOAuthParamsToSession = (params, sessionStorageObj = typeof window !== 'undefined' ? window.sessionStorage : null) => {
   if (!sessionStorageObj) return;
@@ -785,6 +818,39 @@ export function createAuthSessionManager({
   const refreshPromises = new Map();
   let oauthAuthorizeInFlight = null;
 
+  const clientConfigCache = new Map();
+  const clientConfigInFlight = new Map();
+
+  const fetchOAuthClientConfig = async (targetClientId, { force = false } = {}) => {
+    const cleanId = typeof targetClientId === 'string' ? targetClientId.trim() : '';
+    if (!cleanId) return null;
+    if (!force && clientConfigCache.has(cleanId)) {
+      return clientConfigCache.get(cleanId);
+    }
+    if (!force && clientConfigInFlight.has(cleanId)) {
+      return clientConfigInFlight.get(cleanId);
+    }
+    const reqPromise = (async () => {
+      try {
+        const res = await axiosInstance.get(`${apiBase}/oauth/client/${encodeURIComponent(cleanId)}`, {
+          _skipAuthInterceptor: true,
+          timeout: requestTimeoutMs,
+        });
+        if (res?.data?.success && res?.data?.data) {
+          clientConfigCache.set(cleanId, res.data.data);
+          return res.data.data;
+        }
+      } catch {
+        // Fallback safely when client config lookup is unavailable
+      } finally {
+        clientConfigInFlight.delete(cleanId);
+      }
+      return null;
+    })();
+    clientConfigInFlight.set(cleanId, reqPromise);
+    return reqPromise;
+  };
+
   let onSessionUpdatedCb = onSessionUpdated;
   let onSessionExpiredCb = onSessionExpired;
 
@@ -1176,13 +1242,22 @@ export function createAuthSessionManager({
         throw new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
       }
 
+      const activeUser = getActiveUserData();
+      const updatedAccounts = upsertAccountInStorage(localStorageObj, {
+        token: latestToken,
+        refreshToken: latestAccount?.refreshToken || session.refreshToken || '',
+        userData: mergedUser,
+        setAsActive: Boolean(activeUser && isSameAccountEntry({ userData: activeUser }, mergedUser)),
+        preserveExistingRefreshToken: true,
+      });
+
       return {
         ...session,
         accessToken: latestToken,
         refreshToken: latestAccount?.refreshToken || session.refreshToken || '',
         userData: mergedUser,
         accountKey: getAccountKey(mergedUser) || candidateKey,
-        accounts: readStoredAccounts(localStorageObj),
+        accounts: updatedAccounts.length > 0 ? updatedAccounts : readStoredAccounts(localStorageObj),
       };
     } catch (err) {
       if (isCancelledError(err)) {
@@ -1290,11 +1365,20 @@ export function createAuthSessionManager({
         throw new SessionExpiredError('Token identity mismatch for selected account.', 401);
       }
 
+      const verifiedUid = validSession.userData?.userId ?? validSession.userData?.id ?? null;
+      const verifiedEmail = validSession.userData?.email || '';
+
       let authRes;
       try {
         authRes = await axiosInstance.post(
           `${apiBase}/oauth/authorize`,
-          { clientId, redirectUri, state },
+          {
+            clientId,
+            redirectUri,
+            state,
+            ...(verifiedUid != null ? { expectedUserId: Number(verifiedUid) } : {}),
+            ...(verifiedEmail ? { expectedEmail: verifiedEmail } : {}),
+          },
           {
             headers: { Authorization: `Bearer ${validSession.accessToken}` },
             _accountKey: validSession.accountKey,
@@ -1578,6 +1662,7 @@ export function createAuthSessionManager({
     refreshAccountSession,
     ensureValidAccessTokenForAccount,
     authorizeOAuth,
+    fetchOAuthClientConfig,
     installInterceptors,
     getSessionStorage: () => sessionStorageObj,
   };

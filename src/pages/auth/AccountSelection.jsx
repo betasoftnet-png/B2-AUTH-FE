@@ -52,7 +52,7 @@ const AccountSelection = () => {
     PasswordRequirements, validatePassword, AuthenticatorCode,
     setup2FAData, setSetup2FACode, handleVerifyAndEnable2FA,
     cliksBusinessLogo, cliksLogo, authLogo, bitToolLogo,
-    clientId, accessToken,
+    clientId, accessToken, oauthClientConfig,
     // Note: add more here if needed,
     addAuthMode, authenticatorAccounts, businessSignupType, businessTypeData, calculateAge, dashboardTab, error, expandedExternalSessionId, expandedSessionId, externalSessions, fetchAuthenticatorAccounts, fetchEmails, fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, handleAddAuthenticatorAccount, handleBusinessTypeSelect, handleChangePassword, handleDeleteAuthenticatorAccount, handleDisable2FA, handleEnable2FA, handleForgotPasswordClick, handleMailFormSubmit, handleProfileClick, handleRevokeExternalSession, handleRevokeSession, handleSignOutAll, handleVerificationCallback, isEditingRecovery, leaveLegalPage, normalizeIdentifier, onboardingData, onboardingStep, parseUserAgent, profileData, recoveryInfo, redirectUri, saveAccount, sessions, setAccessToken, setAddAuthMode, setAuthenticatorAccounts, setBusinessSignupType, setBusinessTypeData, setClientId, setDashboardTab, setError, setExpandedExternalSessionId, setExpandedSessionId, setExternalSessions, setFetchedGstins, setFetchingGstins, setIsEditingRecovery, setLoading, setOnboardingData, setOnboardingStep, setProfileData, setRecoveryInfo, setRecoveryOptions, setRedirectUri, setSessions, setSettingsData, setSetup2FAData, setShowAddAuthModal, setShowBusinessTypeModal, setShowChangePasswordModal, setShowGstModal, setShowPanModal, setShowSetup2FAModal, setSidebarCategory, setState, setSuccessMessage, setTempToken, setUserEmails, setVerificationStatus, setVerifyPanResult, setVkycUrl, settingsData, setup2FACode, showAddAuthModal, showAlert, showBusinessTypeModal, showChangePasswordModal, showGstModal, showLegalPage, showPanModal, showSetup2FAModal, sidebarCategory, state, successMessage, tempToken, verificationStatus, vkycUrl,} = useAppContext();
 
@@ -63,7 +63,7 @@ const AccountSelection = () => {
               <header className="switcher-header" style={{ textAlign: 'center', marginBottom: '24px' }}>
                 <img src={betaLogo} alt="b2auth" className="auth-logo" style={{ height: '48px', marginBottom: '16px' }} />
                 <h2 style={{ fontSize: '24px', fontWeight: 'bold', marginBottom: '8px' }}>Choose an account</h2>
-                <p style={{ fontSize: '14px', color: '#64748b' }}>to continue to {clientId ? clientId.replace(/-/g, ' ') : 'B2Auth'}</p>
+                <p style={{ fontSize: '14px', color: '#64748b' }}>to continue to {oauthClientConfig?.appName || (clientId ? clientId.replace(/-/g, ' ') : 'B2Auth')}</p>
                 {error && (
                   <div className="b2auth-inline-error" role="alert" style={{ textAlign: 'center' }}>
                     {error}
@@ -85,10 +85,12 @@ const AccountSelection = () => {
                   <div key={acc.userData?.userId || acc.userData?.email || index} className="account-item-card" style={{ opacity: loading ? 0.7 : 1, pointerEvents: loading ? 'none' : 'auto' }}>
                     <div className="account-clickable" onClick={() => !loading && handleSelectAccount(acc)}>
                       <div className="account-avatar">
-                        {acc.userData.firstName?.[0]}
+                        {acc.userData.firstName?.[0] || acc.userData.name?.[0] || acc.userData.email?.[0]?.toUpperCase() || 'U'}
                       </div>
                       <div className="account-info">
-                        <div className="account-name">{acc.userData.firstName} {acc.userData.lastName}</div>
+                        <div className="account-name">
+                          {[acc.userData.firstName, acc.userData.lastName].filter(Boolean).join(' ').trim() || acc.userData.fullName || acc.userData.name || acc.userData.email}
+                        </div>
                         <div className="account-email">{acc.userData.email}</div>
                         {isSignedIn && <span className="signed-in-tag">Signed in</span>}
                       </div>
