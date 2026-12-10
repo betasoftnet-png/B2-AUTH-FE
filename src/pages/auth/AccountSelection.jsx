@@ -63,7 +63,7 @@ const AccountSelection = () => {
               <header className="switcher-header" style={{ textAlign: 'center', marginBottom: '24px' }}>
                 <img src={betaLogo} alt="b2auth" className="auth-logo" style={{ height: '48px', marginBottom: '16px' }} />
                 <h2 style={{ fontSize: '24px', fontWeight: 'bold', marginBottom: '8px' }}>Choose an account</h2>
-                <p style={{ fontSize: '14px', color: '#64748b' }}>to continue to {oauthClientConfig?.appName || (clientId ? clientId.replace(/-/g, ' ') : 'B2Auth')}</p>
+                <p style={{ fontSize: '14px', color: '#64748b' }}>to continue to {(oauthClientConfig?.clientId || clientId) ? (oauthClientConfig?.clientId || clientId).replace(/-/g, ' ') : 'B2Auth'}</p>
                 {error && (
                   <div className="b2auth-inline-error" role="alert" style={{ textAlign: 'center' }}>
                     {error}
