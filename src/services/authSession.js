@@ -598,13 +598,21 @@ export const pruneExpiredSessionsInStorage = (storage = typeof window !== 'undef
 
 export const upsertAccountInStorage = (
   storage,
-  { token, refreshToken, userData, accessTokenExpiresIn, refreshTokenExpiresIn, setAsActive = true }
+  {
+    token,
+    refreshToken,
+    userData,
+    accessTokenExpiresIn,
+    refreshTokenExpiresIn,
+    setAsActive = true,
+    preserveExistingRefreshToken = true,
+  }
 ) => {
   if (!storage || !userData) return [];
   const storedAccounts = readStoredAccounts(storage);
   const existing = storedAccounts.find((acc) => isSameAccountEntry(acc, userData));
 
-  const resolvedRefreshToken = refreshToken || existing?.refreshToken || '';
+  const resolvedRefreshToken = refreshToken || (preserveExistingRefreshToken ? existing?.refreshToken : '') || '';
   const mergedUserData = {
     ...(existing?.userData || {}),
     ...userData,
@@ -1395,9 +1403,10 @@ export function createAuthSessionManager({
             if (
               !config._suppressSessionExpiredCallback &&
               typeof onSessionExpiredCb === 'function' &&
-              config._sessionEpoch === sessionEpoch
+              config._sessionEpoch === sessionEpoch &&
+              (!bearerToken || !getActiveAccessToken() || bearerToken === getActiveAccessToken())
             ) {
-              onSessionExpiredCb({ accountKey, error: expiredErr });
+              onSessionExpiredCb({ accountKey, token: bearerToken, error: expiredErr });
             }
             return Promise.reject(expiredErr);
           }
@@ -1415,9 +1424,10 @@ export function createAuthSessionManager({
               if (
                 !config._suppressSessionExpiredCallback &&
                 typeof onSessionExpiredCb === 'function' &&
-                config._sessionEpoch === sessionEpoch
+                config._sessionEpoch === sessionEpoch &&
+                (!bearerToken || !getActiveAccessToken() || bearerToken === getActiveAccessToken())
               ) {
-                onSessionExpiredCb({ accountKey, error: refreshErr });
+                onSessionExpiredCb({ accountKey, token: bearerToken, error: refreshErr });
               }
             }
             return Promise.reject(refreshErr);
@@ -1456,8 +1466,18 @@ export function createAuthSessionManager({
           const accountKey = config._accountKey || getActiveAccountKey();
 
           if (config._retry) {
-            if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
-              onSessionExpiredCb({ accountKey, error });
+            const rawRetryAuth = config.headers?.Authorization || config.headers?.authorization;
+            const retrySentToken =
+              typeof rawRetryAuth === 'string' && rawRetryAuth.startsWith('Bearer ')
+                ? rawRetryAuth.slice(7).trim()
+                : '';
+            if (
+              !config._suppressSessionExpiredCallback &&
+              typeof onSessionExpiredCb === 'function' &&
+              config._sessionEpoch === sessionEpoch &&
+              (!retrySentToken || !getActiveAccessToken() || retrySentToken === getActiveAccessToken())
+            ) {
+              onSessionExpiredCb({ accountKey, token: retrySentToken, error });
             }
             return Promise.reject(error);
           }
@@ -1487,8 +1507,13 @@ export function createAuthSessionManager({
               clearExpiredAccountInStorage(localStorageObj, resolved.userData, { removeAccountEntry: true });
             }
             const expiredErr = new SessionExpiredError(SESSION_EXPIRED_MESSAGE, 401);
-            if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
-              onSessionExpiredCb({ accountKey, error: expiredErr });
+            if (
+              !config._suppressSessionExpiredCallback &&
+              typeof onSessionExpiredCb === 'function' &&
+              config._sessionEpoch === sessionEpoch &&
+              (!sentToken || !getActiveAccessToken() || sentToken === getActiveAccessToken())
+            ) {
+              onSessionExpiredCb({ accountKey, token: sentToken, error: expiredErr });
             }
             return Promise.reject(expiredErr);
           }
@@ -1516,8 +1541,13 @@ export function createAuthSessionManager({
               return Promise.reject(refreshErr);
             }
             if (isGenuineAuthFailure(refreshErr)) {
-              if (!config._suppressSessionExpiredCallback && typeof onSessionExpiredCb === 'function' && config._sessionEpoch === sessionEpoch) {
-                onSessionExpiredCb({ accountKey, error: refreshErr });
+              if (
+                !config._suppressSessionExpiredCallback &&
+                typeof onSessionExpiredCb === 'function' &&
+                config._sessionEpoch === sessionEpoch &&
+                (!sentToken || !getActiveAccessToken() || sentToken === getActiveAccessToken())
+              ) {
+                onSessionExpiredCb({ accountKey, token: sentToken, error: refreshErr });
               }
             }
             return Promise.reject(refreshErr);

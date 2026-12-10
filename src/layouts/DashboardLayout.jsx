@@ -13,7 +13,7 @@ import betaLogo from '../assets/beta2.png';
 
 const DashboardLayout = () => {
   const {
-    profileData, redirectUri, handleLogout, handleAddAccount,
+    profileData, redirectUri, handleLogout, handleAddAccount, isAuthInitializing,
     topbarRightRef, showAccountSwitcher, setShowAccountSwitcher, accounts,
     handleSwitchAccount, handleProfileClick, sidebarCategory, setSidebarCategory,
     accessToken, fetchFullProfile, fetchAuthenticatorAccounts, fetchSessions, fetchExternalSessions,
@@ -24,10 +24,11 @@ const DashboardLayout = () => {
   const location = useLocation();
 
   useEffect(() => {
+    if (isAuthInitializing) return;
     if (!accessToken) {
-      navigate(`/${buildOAuthSearchString(oauthParams)}`);
+      navigate(`/${buildOAuthSearchString(oauthParams)}`, { replace: true });
     }
-  }, [accessToken, navigate, oauthParams]);
+  }, [accessToken, isAuthInitializing, navigate, oauthParams]);
 
   const currentTab = location.pathname.split('/')[1] || 'dashboard';
   const isDashboard = currentTab === 'dashboard';
@@ -38,14 +39,16 @@ const DashboardLayout = () => {
     const timer = setTimeout(() => {
       setHasMounted(true);
     }, 50);
-    const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
-  const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);
-  const displayFirstName = profileData?.firstName ?? formData.firstName;
-  const displayLastName = profileData?.lastName ?? formData.lastName;
-  const displayEmail = profileData?.email || formData.identifier;
-
-  return () => clearTimeout(timer);
+    return () => clearTimeout(timer);
   }, []);
+
+  if (isAuthInitializing && !accessToken) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '100vh' }}>
+        <RefreshCw className="spin" size={24} color="#64748b" />
+      </div>
+    );
+  }
 
   const activeClaims = accessToken ? parseJwtClaims(accessToken) : null;
   const activeIdentity = profileData || (activeClaims ? { userId: activeClaims.userId, email: activeClaims.sub } : null);

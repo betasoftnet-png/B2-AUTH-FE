@@ -149,7 +149,36 @@ const AuthenticatorCode = ({ secret }) => {
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8080/api';
 const LEGAL_ROUTES = new Set(['/privacy-policy', '/terms-and-conditions']);
+const DASHBOARD_ROUTES = new Set(['/dashboard', '/security', '/settings', '/activity']);
 
+const safeJsonParseUser = (raw) => {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+};
+
+const getInitialAuthInitializing = () => {
+  if (LEGAL_ROUTES.has(window.location.pathname)) return false;
+  const params = new URLSearchParams(window.location.search);
+  const refId = params.get('reference_id') || params.get('verification_id');
+  const cid = params.get('client_id') || params.get('clientId');
+  if (window.location.pathname === '/verification-complete' || refId || cid) {
+    return false;
+  }
+  const storedToken = localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+  const storedRefresh = localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN);
+  const storedUser = localStorage.getItem(STORAGE_KEYS.USER_DATA);
+  const storedAccounts = readStoredAccounts();
+  if (storedToken && storedUser) return true;
+  if (storedRefresh && storedUser) return true;
+  if (DASHBOARD_ROUTES.has(window.location.pathname) && storedAccounts.some(hasValidOrRefreshableSession)) {
+    return true;
+  }
+  return false;
+};
 
 const getInitialView = () => {
   if (window.location.pathname === '/privacy-policy') return 'legal-privacy';
@@ -174,6 +203,7 @@ function App() {
   const navigate = useNavigate();
 
   const [view, setView] = useState(getInitialView); // login-email, login-password, signup-selection, signup-profile, signup-child, signup-business, signup-mail, dashboard, verifying, signup-vkyc
+  const [isAuthInitializing, setIsAuthInitializing] = useState(getInitialAuthInitializing);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [verifyPanResult, setVerifyPanResult] = useState('');
@@ -548,13 +578,20 @@ function App() {
           setAccessToken(nextToken);
         }
       },
-      onSessionExpired: ({ error: expiredErr }) => {
+      onSessionExpired: ({ error: expiredErr, token: failedToken }) => {
+        if (loginInFlightRef.current || selectAccountInFlightRef.current) {
+          return;
+        }
+        if (failedToken && !isTokenStillActive(failedToken)) {
+          return;
+        }
         const currentView = viewRef.current;
-        // Never show session-expired or log out during initial login/signup/forgot-password
+        // Never show session-expired or log out during initial login/account-selection/signup/forgot-password
         if (
           currentView === 'login-email' ||
           currentView === 'login-password' ||
           currentView === 'login-2fa' ||
+          currentView === 'account-selection' ||
           currentView.startsWith('signup') ||
           currentView.startsWith('forgot')
         ) {
@@ -569,6 +606,9 @@ function App() {
 
     const handleStorageSync = (event) => {
       if (!event.key || ![STORAGE_KEYS.ACCOUNTS, STORAGE_KEYS.ACCESS_TOKEN, STORAGE_KEYS.USER_DATA].includes(event.key)) {
+        return;
+      }
+      if (loginInFlightRef.current || selectAccountInFlightRef.current) {
         return;
       }
 
@@ -649,6 +689,7 @@ function App() {
       accessTokenExpiresIn: tokenMeta.accessTokenExpiresIn,
       refreshTokenExpiresIn: tokenMeta.refreshTokenExpiresIn,
       setAsActive: true,
+      preserveExistingRefreshToken: tokenMeta.preserveExistingRefreshToken ?? false,
     });
     setAccounts(updatedAccounts);
     return updatedAccounts;
@@ -697,6 +738,7 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    const mountEpoch = authManager.getSessionEpoch();
     const params = new URLSearchParams(window.location.search);
     const refId = params.get('reference_id') || params.get('verification_id');
     const parsedOAuth = parseOAuthParams(window.location.search, window.location.pathname, window.sessionStorage);
@@ -709,12 +751,14 @@ function App() {
         setState(parsedOAuth.state);
         setRegistrationMode(parsedOAuth.registrationMode);
       }
+      setIsAuthInitializing(false);
       return;
     }
 
     // MANUAL ROUTE DETECTION: Check if we are on /verification-complete
     if (window.location.pathname === '/verification-complete' || refId) {
       if (refId) {
+        setIsAuthInitializing(false);
         handleVerificationCallback(refId);
         return;
       }
@@ -734,6 +778,7 @@ function App() {
 
     // 1. If it's an OAuth flow (clientId present), ensure expired accounts are never presented as active
     if (parsedOAuth.clientId) {
+      setIsAuthInitializing(false);
       const pruned = pruneExpiredSessionsInStorage(localStorage);
       setAccounts(pruned.accounts);
 
@@ -748,26 +793,48 @@ function App() {
             (a.token && a.token === storedToken ? -1 : b.token && b.token === storedToken ? 1 : 0)
           );
           for (const acc of ordered) {
-            if (cancelled || selectAccountInFlightRef.current) return;
+            if (
+              cancelled ||
+              mountEpoch !== authManager.getSessionEpoch() ||
+              loginInFlightRef.current ||
+              selectAccountInFlightRef.current
+            ) {
+              return;
+            }
             const accKey = getAccountKey(acc);
             if (!accKey) continue;
             try {
               const verified = await authManager.ensureValidAccessTokenForAccount(acc, {
                 verifyWithBackend: true,
               });
-              if (cancelled) return;
+              if (
+                cancelled ||
+                mountEpoch !== authManager.getSessionEpoch() ||
+                loginInFlightRef.current ||
+                selectAccountInFlightRef.current
+              ) {
+                return;
+              }
               setAccounts(readStoredAccounts());
               if (verified?.accessToken && verified.accessToken === localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN)) {
                 setAccessToken(verified.accessToken);
               }
               markAccountConfirmedSignedIn(verified?.userData || accKey);
             } catch (err) {
-              if (cancelled || isCancelledError(err)) return;
+              if (
+                cancelled ||
+                isCancelledError(err) ||
+                mountEpoch !== authManager.getSessionEpoch() ||
+                loginInFlightRef.current ||
+                selectAccountInFlightRef.current
+              ) {
+                return;
+              }
               if (isGenuineAuthFailure(err)) {
                 unmarkAccountConfirmedSignedIn(accKey);
                 const remaining = readStoredAccounts();
                 setAccounts(remaining);
-                if (remaining.length === 0 && !selectAccountInFlightRef.current) {
+                if (remaining.length === 0 && !selectAccountInFlightRef.current && !loginInFlightRef.current) {
                   authManager.clearActiveSessionStorage();
                   setAccessToken('');
                   setUseSavedAccount(false);
@@ -797,76 +864,100 @@ function App() {
 
     setAccounts(storedAccounts);
 
+    const isStaleMountOrLoginActive = () =>
+      cancelled ||
+      mountEpoch !== authManager.getSessionEpoch() ||
+      loginInFlightRef.current ||
+      selectAccountInFlightRef.current;
+
+    const restorableFallbackAccount =
+      !storedToken && !storedUserRaw && DASHBOARD_ROUTES.has(window.location.pathname)
+        ? storedAccounts.find(hasValidOrRefreshableSession) || null
+        : null;
+
+    const effectiveStoredUserRaw =
+      storedUserRaw || (restorableFallbackAccount?.userData ? JSON.stringify(restorableFallbackAccount.userData) : '');
+    const effectiveStoredToken = storedToken || restorableFallbackAccount?.token || '';
+    const effectiveRefreshToken = storedRefreshToken || restorableFallbackAccount?.refreshToken || '';
+
     // 2. Regular Session Restoration
-    if (storedToken && storedUserRaw && !refId && !parsedOAuth.clientId) {
+    if ((effectiveStoredToken || effectiveRefreshToken) && effectiveStoredUserRaw && !refId && !parsedOAuth.clientId) {
       const validateAndRestore = async () => {
-        let parsedUser = null;
         try {
-          parsedUser = JSON.parse(storedUserRaw);
-        } catch {
-          handleLogout({ preserveIdentifier: true });
-          return;
-        }
+          let parsedUser = null;
+          try {
+            parsedUser = JSON.parse(effectiveStoredUserRaw);
+          } catch {
+            if (!isStaleMountOrLoginActive()) {
+              handleLogout({ preserveIdentifier: true });
+            }
+            return;
+          }
 
-        if (!doesTokenMatchAccount(storedToken, parsedUser, storedAccounts)) {
-          clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
-          handleLogout({
-            errorMessage: SESSION_EXPIRED_MESSAGE,
-            preserveIdentifier: true,
-          });
-          return;
-        }
+          if (effectiveStoredToken && !doesTokenMatchAccount(effectiveStoredToken, parsedUser, storedAccounts)) {
+            if (isStaleMountOrLoginActive()) return;
+            clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+            handleLogout({
+              errorMessage: SESSION_EXPIRED_MESSAGE,
+              preserveIdentifier: true,
+            });
+            return;
+          }
 
-        const hasRefreshSession = Boolean(storedRefreshToken && !isTokenStrictlyExpired(storedRefreshToken));
-        if (!hasRefreshSession && isTokenExpiredOrExpiringSoon(storedToken, 0)) {
-          clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
-          handleLogout({
-            errorMessage: SESSION_EXPIRED_MESSAGE,
-            preserveIdentifier: true,
-          });
-          return;
-        }
+          const hasRefreshSession = Boolean(effectiveRefreshToken && !isTokenStrictlyExpired(effectiveRefreshToken));
+          if (!hasRefreshSession && (!effectiveStoredToken || isTokenExpiredOrExpiringSoon(effectiveStoredToken, 0))) {
+            if (isStaleMountOrLoginActive()) return;
+            clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+            handleLogout({
+              errorMessage: SESSION_EXPIRED_MESSAGE,
+              preserveIdentifier: true,
+            });
+            return;
+          }
 
-        setView('restoring');
-        setEmailsLoading(true);
-        try {
-          let activeToken = storedToken;
-          if (isTokenExpiredOrExpiringSoon(storedToken, 15000)) {
+          setView('restoring');
+          setEmailsLoading(true);
+
+          let activeToken = effectiveStoredToken;
+          if (!activeToken || isTokenExpiredOrExpiringSoon(activeToken, 15000)) {
             const refreshed = await authManager.ensureValidAccessTokenForAccount({
-              token: storedToken,
-              refreshToken: storedRefreshToken,
+              token: activeToken,
+              refreshToken: effectiveRefreshToken,
               userData: parsedUser,
             });
             activeToken = refreshed.accessToken;
           }
 
-          if (cancelled) return;
+          if (isStaleMountOrLoginActive()) return;
 
           // Validate session with /users/me first before firing other protected calls
           const meRes = await axios.get(`${API_BASE}/users/me`, {
             headers: { Authorization: `Bearer ${activeToken}` },
+            _sessionEpoch: mountEpoch,
             _suppressSessionExpiredCallback: true,
           });
 
-          if (cancelled) return;
+          if (isStaleMountOrLoginActive()) return;
 
           const latestToken = authManager.getActiveAccessToken() || activeToken;
 
           if (meRes.data.success) {
+            const profile = meRes.data.data;
+            const restoreKey = getAccountKey(profile);
             const res = await axios.get(`${API_BASE}/emails/list`, {
               headers: { Authorization: `Bearer ${latestToken}` },
+              _accountKey: restoreKey,
+              _sessionEpoch: mountEpoch,
               _suppressSessionExpiredCallback: true,
             });
 
-            if (cancelled || !isTokenStillActive(latestToken)) return;
+            if (isStaleMountOrLoginActive() || !isTokenStillActive(latestToken)) return;
 
             const fetchedEmailsList = res.data.success ? (res.data.data.emails || []) : [];
             setAccessToken(latestToken);
             if (res.data.success) {
               setUserEmails(fetchedEmailsList);
             }
-            const profile = meRes.data.data;
-            const restoreKey = getAccountKey(profile);
             markAccountConfirmedSignedIn(restoreKey);
             setProfileData(profile);
             syncAuthenticatedAccountMetadata(latestToken, { emails: fetchedEmailsList, profile });
@@ -877,51 +968,72 @@ function App() {
               lastName: profile.lastName || ''
             }));
             // fetch others in parallel
-            fetchSessions(latestToken, { accountKey: restoreKey });
-            fetchExternalSessions(latestToken, { accountKey: restoreKey });
-            fetchRecoveryInfo(latestToken, { accountKey: restoreKey });
-            fetchAuthenticatorAccounts(latestToken);
+            fetchSessions(latestToken, { accountKey: restoreKey, suppressSessionExpired: true });
+            fetchExternalSessions(latestToken, { accountKey: restoreKey, suppressSessionExpired: true });
+            fetchRecoveryInfo(latestToken, { accountKey: restoreKey, suppressSessionExpired: true });
+            fetchAuthenticatorAccounts(latestToken, { accountKey: restoreKey, suppressSessionExpired: true });
 
             if (profile.accountType === 'BUSINESS' && !profile.onboarded) {
               setView('signup-business-onboarding');
+              if (window.location.pathname !== '/') {
+                navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`, { replace: true });
+              }
             } else {
               setView('dashboard');
-              if (location.pathname === '/') {
-                navigate('/dashboard');
+              if (!DASHBOARD_ROUTES.has(window.location.pathname)) {
+                navigate('/dashboard', { replace: true });
               }
             }
-          } else {
+          } else if (!isStaleMountOrLoginActive()) {
             clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
             handleLogout({
               errorMessage: SESSION_EXPIRED_MESSAGE,
             });
           }
         } catch (err) {
-          if (cancelled || isCancelledError(err)) return;
+          if (isStaleMountOrLoginActive() || isCancelledError(err)) return;
 
           if (isTransientNetworkOrServerError(err) || err.isTransient) {
             // Do NOT log out users for temporary network or server errors
-            const latestToken = authManager.getActiveAccessToken() || storedToken;
+            const latestToken = authManager.getActiveAccessToken() || effectiveStoredToken;
+            if (!latestToken) {
+              handleLogout({
+                errorMessage: SESSION_EXPIRED_MESSAGE,
+                preserveIdentifier: true,
+              });
+              return;
+            }
             setAccessToken(latestToken);
-            if (parsedUser) {
-              setProfileData(parsedUser);
+            const fallbackUser = safeJsonParseUser(effectiveStoredUserRaw);
+            if (fallbackUser) {
+              setProfileData(fallbackUser);
             }
             setFormData(prev => ({
               ...prev,
-              identifier: parsedUser?.email || parsedUser?.username || '',
-              firstName: parsedUser?.firstName || '',
-              lastName: parsedUser?.lastName || ''
+              identifier: fallbackUser?.email || fallbackUser?.username || '',
+              firstName: fallbackUser?.firstName || '',
+              lastName: fallbackUser?.lastName || ''
             }));
-            setView(parsedUser?.accountType === 'BUSINESS' && !parsedUser?.onboarded ? 'signup-business-onboarding' : 'dashboard');
-            if (window.location.pathname === '/') {
-              navigate('/dashboard');
+            if (fallbackUser?.accountType === 'BUSINESS' && !fallbackUser?.onboarded) {
+              setView('signup-business-onboarding');
+              if (window.location.pathname !== '/') {
+                navigate(`/${buildOAuthSearchString(oauthParamsRef.current)}`, { replace: true });
+              }
+            } else {
+              setView('dashboard');
+              if (!DASHBOARD_ROUTES.has(window.location.pathname)) {
+                navigate('/dashboard', { replace: true });
+              }
             }
             showAlert('Temporary connection issue. Some data may be unavailable until reconnected.', 'error');
             return;
           }
 
           if (isGenuineAuthFailure(err)) {
-            clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+            const parsedUser = safeJsonParseUser(effectiveStoredUserRaw);
+            if (parsedUser) {
+              clearExpiredAccountInStorage(localStorage, parsedUser, { removeAccountEntry: true });
+            }
             handleLogout({
               errorMessage: formatSessionExpiredMessage(err, SESSION_EXPIRED_MESSAGE),
             });
@@ -935,10 +1047,18 @@ function App() {
           if (!cancelled) {
             setEmailsLoading(false);
             setEmailsLoaded(true);
+            setIsAuthInitializing(false);
           }
         }
       };
       validateAndRestore();
+    } else {
+      // Clear any orphaned access token without userData so stale tokens are never reused
+      if (storedToken && !storedUserRaw) {
+        authManager.clearActiveSessionStorage();
+        setAccessToken('');
+      }
+      setIsAuthInitializing(false);
     }
 
     return () => {
@@ -1015,7 +1135,7 @@ function App() {
   };
 
   // API CALLS
-  const fetchEmails = async (token, { fallbackProfile = null, accountKey = '' } = {}) => {
+  const fetchEmails = async (token, { fallbackProfile = null, accountKey = '', suppressSessionExpired = false } = {}) => {
     if (!token) return;
     setEmailsLoading(true);
     try {
@@ -1023,6 +1143,7 @@ function App() {
       const res = await axios.get(`${API_BASE}/emails/list`, {
         headers: { Authorization: `Bearer ${token}` },
         ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
+        ...(suppressSessionExpired ? { _suppressSessionExpiredCallback: true } : {}),
       });
       if (!isTokenStillActive(token)) return;
       if (res.data.success) {
@@ -1047,13 +1168,14 @@ function App() {
     }
   };
 
-  const fetchSessions = async (token, { accountKey = '' } = {}) => {
+  const fetchSessions = async (token, { accountKey = '', suppressSessionExpired = false } = {}) => {
     if (!token) return;
     try {
       const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/auth/sessions`, {
         headers: { Authorization: `Bearer ${token}` },
         ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
+        ...(suppressSessionExpired ? { _suppressSessionExpiredCallback: true } : {}),
       });
       if (!isTokenStillActive(token)) return;
       if (res.data.success) {
@@ -1066,7 +1188,7 @@ function App() {
     }
   };
 
-  const fetchExternalSessions = async (token, { accountKey = '' } = {}) => {
+  const fetchExternalSessions = async (token, { accountKey = '', suppressSessionExpired = false } = {}) => {
     if (!token) return;
     const reqSeq = ++externalSessionsReqSeqRef.current;
     try {
@@ -1074,6 +1196,7 @@ function App() {
       const res = await axios.get(`${API_BASE}/auth/sessions/external`, {
         headers: { Authorization: `Bearer ${token}` },
         ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
+        ...(suppressSessionExpired ? { _suppressSessionExpiredCallback: true } : {}),
       });
       if (reqSeq !== externalSessionsReqSeqRef.current || !isTokenStillActive(token)) {
         return;
@@ -1251,13 +1374,14 @@ function App() {
   };
 
 
-  const fetchRecoveryInfo = async (token, { accountKey = '' } = {}) => {
+  const fetchRecoveryInfo = async (token, { accountKey = '', suppressSessionExpired = false } = {}) => {
     if (!token) return;
     try {
       const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
       const res = await axios.get(`${API_BASE}/users/recovery`, {
         headers: { Authorization: `Bearer ${token}` },
         ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
+        ...(suppressSessionExpired ? { _suppressSessionExpiredCallback: true } : {}),
       });
       if (!isTokenStillActive(token)) return;
       if (res.data.success) {
@@ -1297,17 +1421,20 @@ function App() {
     });
   };
 
-  const fetchAuthenticatorAccounts = async (token, { force = false } = {}) => {
+  const fetchAuthenticatorAccounts = async (token, { force = false, accountKey = '', suppressSessionExpired = false } = {}) => {
     if (!token) return;
     if (!force && authAccountsInFlightRef.current.token === token && authAccountsInFlightRef.current.promise) {
       return authAccountsInFlightRef.current.promise;
     }
 
     const reqSeq = ++authAccountsReqSeqRef.current;
+    const { accountKey: resolvedKey } = resolveTokenRequestMeta(token, accountKey);
     const requestPromise = (async () => {
       try {
         const res = await axios.get(`${API_BASE}/users/2fa/accounts`, {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          ...(resolvedKey ? { _accountKey: resolvedKey } : {}),
+          ...(suppressSessionExpired ? { _suppressSessionExpiredCallback: true } : {}),
         });
         if (reqSeq !== authAccountsReqSeqRef.current || !isTokenStillActive(token)) {
           return;
@@ -1723,6 +1850,7 @@ function App() {
     };
 
     const resolvedAccountKey = getAccountKey(accountUserData);
+    const loginEpoch = authManager.getSessionEpoch();
     pendingLoginIdentifierRef.current = '';
     previousActiveSessionRef.current = null;
     setTempToken('');
@@ -1734,16 +1862,14 @@ function App() {
     saveAccount(token, accountUserData, refreshToken, {
       accessTokenExpiresIn: authData.accessTokenExpiresIn,
       refreshTokenExpiresIn: authData.refreshTokenExpiresIn,
+      preserveExistingRefreshToken: false,
     });
-    markAccountConfirmedSignedIn(resolvedAccountKey);
-    setAccessToken(token);
 
-    const isB2AuthFlow =
-      window.location.hostname.includes('b2auth.com') ||
-      window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1';
+    const isB2AuthFlow = !window.location.hostname.includes('bnxmail.com');
 
     if (activeClientId === 'account-ui' && activeRedirectUri) {
+      markAccountConfirmedSignedIn(resolvedAccountKey);
+      setAccessToken(token);
       window.location.href = buildAccountTokenRedirectUrl(activeRedirectUri, token);
       return true;
     }
@@ -1758,11 +1884,22 @@ function App() {
           refreshToken,
           userData: accountUserData,
         });
+        if (loginEpoch !== authManager.getSessionEpoch()) {
+          return false;
+        }
+        markAccountConfirmedSignedIn(resolvedAccountKey);
+        setAccessToken(authResult?.session?.accessToken || token);
         window.location.href = authResult.redirectUrl;
         return true;
       } catch (authErr) {
-        if (isCancelledError(authErr)) {
+        if (isCancelledError(authErr) || loginEpoch !== authManager.getSessionEpoch()) {
           return false;
+        }
+        if (isGenuineAuthFailure(authErr)) {
+          authManager.clearActiveSessionStorage();
+          unmarkAccountConfirmedSignedIn(resolvedAccountKey);
+          setAccounts(readStoredAccounts());
+          setAccessToken('');
         }
         const classified = classifyAuthRequestError(authErr);
         console.error('SSO Authorization Error:', classified.status || classified.kind, classified.message);
@@ -1777,47 +1914,126 @@ function App() {
     }
 
     if (isB2AuthFlow || isRecoveryFallback) {
-      setProfileData(accountUserData);
+      let verifiedToken = token;
+      let verifiedProfile = accountUserData;
+
+      const verifyNewSessionWithMe = () =>
+        axios.get(`${API_BASE}/users/me`, {
+          headers: { Authorization: `Bearer ${verifiedToken}` },
+          _accountKey: resolvedAccountKey,
+          _expectedUserData: accountUserData,
+          _sessionEpoch: loginEpoch,
+          _suppressSessionExpiredCallback: true,
+        });
+
+      try {
+        let meRes;
+        try {
+          meRes = await verifyNewSessionWithMe();
+        } catch (firstMeErr) {
+          if (isCancelledError(firstMeErr) || loginEpoch !== authManager.getSessionEpoch()) {
+            return false;
+          }
+          if (isTransientNetworkOrServerError(firstMeErr)) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            if (loginEpoch !== authManager.getSessionEpoch()) {
+              return false;
+            }
+            meRes = await verifyNewSessionWithMe();
+          } else {
+            throw firstMeErr;
+          }
+        }
+
+        if (loginEpoch !== authManager.getSessionEpoch()) {
+          return false;
+        }
+
+        if (!meRes?.data?.success || !meRes?.data?.data) {
+          authManager.clearActiveSessionStorage();
+          unmarkAccountConfirmedSignedIn(resolvedAccountKey);
+          setAccessToken('');
+          setError('Unable to verify your login session. Please try again.');
+          return false;
+        }
+
+        const profile = meRes.data.data;
+        if (!isSameAccountEntry({ userData: accountUserData, token: verifiedToken }, profile)) {
+          const updated = clearExpiredAccountInStorage(localStorage, accountUserData, { removeAccountEntry: true });
+          authManager.clearActiveSessionStorage();
+          unmarkAccountConfirmedSignedIn(resolvedAccountKey);
+          setAccounts(updated);
+          setAccessToken('');
+          setError('Authenticated account identity mismatch. Please try again.');
+          return false;
+        }
+
+        const latestActiveToken = authManager.getActiveAccessToken();
+        if (latestActiveToken && (!resolvedAccountKey || doesTokenMatchAccount(latestActiveToken, accountUserData, readStoredAccounts()))) {
+          verifiedToken = latestActiveToken;
+        }
+        if (!isTokenStillActive(verifiedToken)) {
+          return false;
+        }
+
+        verifiedProfile = { ...accountUserData, ...profile };
+      } catch (meErr) {
+        if (isCancelledError(meErr) || loginEpoch !== authManager.getSessionEpoch()) {
+          return false;
+        }
+        if (isGenuineAuthFailure(meErr) || meErr?.response?.status === 403) {
+          const updated = clearExpiredAccountInStorage(localStorage, accountUserData, { removeAccountEntry: true });
+          setAccounts(updated);
+        } else {
+          authManager.clearActiveSessionStorage();
+        }
+        unmarkAccountConfirmedSignedIn(resolvedAccountKey);
+        setAccessToken('');
+        const classified = classifyAuthRequestError(meErr);
+        setError(classified.message || 'Unable to verify your login session. Please try again.');
+        return false;
+      }
+
+      const verifiedKey = getAccountKey(verifiedProfile) || resolvedAccountKey;
+      markAccountConfirmedSignedIn(verifiedKey);
+      setAccessToken(verifiedToken);
+      setProfileData(verifiedProfile);
+      syncAuthenticatedAccountMetadata(verifiedToken, { profile: verifiedProfile });
       setFormData(prev => ({
         ...prev,
-        identifier: authData.email || prev.identifier,
-        firstName: authData.firstName || '',
-        lastName: authData.lastName || '',
+        identifier: verifiedProfile.email || authData.email || prev.identifier,
+        firstName: verifiedProfile.firstName || authData.firstName || '',
+        lastName: verifiedProfile.lastName || authData.lastName || '',
         password: '',
         otp: '',
       }));
-      fetchEmails(token, { fallbackProfile: accountUserData, accountKey: resolvedAccountKey });
-      axios
-        .get(`${API_BASE}/users/me`, {
-          headers: { Authorization: `Bearer ${token}` },
-          _accountKey: resolvedAccountKey,
-          _expectedUserData: accountUserData,
-          _suppressSessionExpiredCallback: true,
-        })
-        .then((meRes) => {
-          if (meRes.data?.success && isTokenStillActive(token)) {
-            const profile = meRes.data.data;
-            if (isSameAccountEntry({ userData: accountUserData, token }, profile)) {
-              setProfileData(profile);
-              syncAuthenticatedAccountMetadata(token, { profile });
-            }
-          }
-        })
-        .catch(() => {});
-      fetchSessions(token, { accountKey: resolvedAccountKey });
-      fetchExternalSessions(token, { accountKey: resolvedAccountKey });
-      fetchRecoveryInfo(token, { accountKey: resolvedAccountKey });
-      fetchAuthenticatorAccounts(token);
 
-      if (authData.accountType === 'BUSINESS' && !authData.onboarded) {
+      fetchEmails(verifiedToken, {
+        fallbackProfile: verifiedProfile,
+        accountKey: verifiedKey,
+        suppressSessionExpired: true,
+      });
+      fetchSessions(verifiedToken, { accountKey: verifiedKey, suppressSessionExpired: true });
+      fetchExternalSessions(verifiedToken, { accountKey: verifiedKey, suppressSessionExpired: true });
+      fetchRecoveryInfo(verifiedToken, { accountKey: verifiedKey, suppressSessionExpired: true });
+      fetchAuthenticatorAccounts(verifiedToken, { accountKey: verifiedKey, suppressSessionExpired: true });
+
+      if (verifiedProfile.accountType === 'BUSINESS' && !verifiedProfile.onboarded) {
         setView('signup-business-onboarding');
+        if (window.location.pathname !== '/') {
+          navigate(`/${buildOAuthSearchString(currentOAuth)}`, { replace: true });
+        }
       } else {
         setView('dashboard');
-        if (window.location.pathname === '/') navigate('/dashboard');
+        if (!DASHBOARD_ROUTES.has(window.location.pathname)) {
+          navigate('/dashboard', { replace: true });
+        }
       }
       return true;
     }
 
+    markAccountConfirmedSignedIn(resolvedAccountKey);
+    setAccessToken(token);
     window.location.href = 'https://mail.bnxmail.com';
     return true;
   };
@@ -1864,7 +2080,8 @@ function App() {
       const activeToken = validSession.accessToken;
       const activeRefresh = validSession.refreshToken;
       const resolvedUser = validSession.userData || userData;
-      markAccountConfirmedSignedIn(resolvedUser);
+      const selectedKey = getAccountKey(resolvedUser) || validSession.accountKey;
+      markAccountConfirmedSignedIn(selectedKey);
 
       if (resolvedUser?.email) {
         localStorage.setItem(STORAGE_KEYS.LAST_IDENTIFIER, resolvedUser.email);
@@ -1875,7 +2092,15 @@ function App() {
         userData: resolvedUser,
       });
       setAccessToken(activeToken);
-      setFormData(prev => ({ ...prev, identifier: resolvedUser.email || '', password: '' }));
+      setProfileData(resolvedUser);
+      syncAuthenticatedAccountMetadata(activeToken, { profile: resolvedUser });
+      setFormData(prev => ({
+        ...prev,
+        identifier: resolvedUser.email || '',
+        firstName: resolvedUser.firstName || '',
+        lastName: resolvedUser.lastName || '',
+        password: '',
+      }));
 
       if (activeClientId === 'account-ui' && activeRedirectUri) {
         window.location.href = buildAccountTokenRedirectUrl(activeRedirectUri, activeToken);
@@ -1900,12 +2125,22 @@ function App() {
         return;
       }
 
-      fetchEmails(activeToken);
-      fetchSessions(activeToken);
-      fetchExternalSessions(activeToken);
-      fetchRecoveryInfo(activeToken);
-      setView('dashboard');
-      if (window.location.pathname === '/') navigate('/dashboard');
+      fetchEmails(activeToken, { fallbackProfile: resolvedUser, accountKey: selectedKey, suppressSessionExpired: true });
+      fetchSessions(activeToken, { accountKey: selectedKey, suppressSessionExpired: true });
+      fetchExternalSessions(activeToken, { accountKey: selectedKey, suppressSessionExpired: true });
+      fetchRecoveryInfo(activeToken, { accountKey: selectedKey, suppressSessionExpired: true });
+      fetchAuthenticatorAccounts(activeToken, { accountKey: selectedKey, suppressSessionExpired: true });
+      if (resolvedUser?.accountType === 'BUSINESS' && !resolvedUser?.onboarded) {
+        setView('signup-business-onboarding');
+        if (window.location.pathname !== '/') {
+          navigate(`/${buildOAuthSearchString(currentOAuth)}`, { replace: true });
+        }
+      } else {
+        setView('dashboard');
+        if (!DASHBOARD_ROUTES.has(window.location.pathname)) {
+          navigate('/dashboard', { replace: true });
+        }
+      }
     } catch (err) {
       if (isCancelledError(err) || selectEpoch !== authManager.getSessionEpoch()) {
         return;
@@ -3131,8 +3366,25 @@ function App() {
   }
 
 
+  useEffect(() => {
+    if (isAuthInitializing || loginInFlightRef.current || selectAccountInFlightRef.current) {
+      return;
+    }
+    if (
+      !oauthParamsRef.current?.clientId &&
+      view === 'dashboard' &&
+      accessToken &&
+      !isTokenStrictlyExpired(accessToken) &&
+      !DASHBOARD_ROUTES.has(location.pathname) &&
+      !LEGAL_ROUTES.has(location.pathname) &&
+      location.pathname !== '/verification-complete'
+    ) {
+      navigate('/dashboard', { replace: true });
+    }
+  }, [accessToken, isAuthInitializing, location.pathname, navigate, view]);
+
   const contextValue = {
-    AuthenticatorCode, PasswordRequirements, API_BASE, accessToken, accounts, confirmedSignedInKeys, addAuthMode, authenticatorAccounts,
+    AuthenticatorCode, PasswordRequirements, API_BASE, accessToken, accounts, confirmedSignedInKeys, isAuthInitializing, addAuthMode, authenticatorAccounts,
     businessSignupType, businessTypeData, calculateAge, clientId, customAlert, dashboardTab, emailsLoaded, emailsLoading, error,
     expandedExternalSessionId, expandedSessionId, externalSessions, fetchAuthenticatorAccounts, fetchEmails,
     fetchExternalSessions, fetchFullProfile, fetchRecoveryInfo, fetchSessions, fetchedGstins,

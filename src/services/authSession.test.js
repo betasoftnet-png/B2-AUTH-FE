@@ -1152,3 +1152,99 @@ test('first-attempt SSO recovers when /users/me returns 401 and initial /auth/re
     eject();
   }
 });
+
+test('fresh login does not reuse stale refresh tokens and stale 401s never invalidate a newer session', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 501, email: 'alice@bnxmail.com', username: 'alice', accountType: 'PERSONAL' };
+  const oldExpiredRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 501, expOffsetSec: -600 });
+  const staleToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 501, expOffsetSec: 600 });
+  const freshToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 501, expOffsetSec: 3600 });
+
+  upsertAccountInStorage(localStorage, {
+    token: staleToken,
+    refreshToken: oldExpiredRefresh,
+    userData: alice,
+  });
+
+  // Fresh login passing empty refreshToken with preserveExistingRefreshToken: false must NOT keep oldExpiredRefresh
+  const updatedAccounts = upsertAccountInStorage(localStorage, {
+    token: freshToken,
+    refreshToken: '',
+    userData: alice,
+    preserveExistingRefreshToken: false,
+  });
+  assert.equal(updatedAccounts[0].refreshToken, '');
+  assert.equal(localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN), null);
+  assert.equal(localStorage.getItem(STORAGE_KEYS.ACCESS_TOKEN), freshToken);
+
+  let expiredCallbackCount = 0;
+  const expiredTokens = [];
+
+  const client = axios.create({
+    adapter: async (config) => {
+      const authHeader = config.headers?.Authorization || config.headers?.authorization || '';
+      if (config.url.endsWith('/ok-with-fresh') && authHeader === `Bearer ${freshToken}`) {
+        return { status: 200, data: { success: true }, headers: {}, config };
+      }
+      const err = new Error('Unauthorized');
+      err.config = config;
+      err.response = {
+        status: 401,
+        data: { success: false, errorCode: 'TOKEN_INVALID', message: 'Invalid token' },
+      };
+      throw err;
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+    onSessionExpired: ({ token }) => {
+      expiredCallbackCount += 1;
+      expiredTokens.push(token);
+    },
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    // Request carrying staleToken recovers via newly active freshToken without firing onSessionExpired
+    const recovered = await client.get('http://localhost:8080/api/ok-with-fresh', {
+      headers: { Authorization: `Bearer ${staleToken}` },
+    });
+    assert.equal(recovered.status, 200);
+    assert.equal(expiredCallbackCount, 0);
+
+    // Delayed retried 401 still carrying staleToken when freshToken is active must NOT fire onSessionExpired
+    await assert.rejects(
+      () =>
+        client.get('http://localhost:8080/api/emails/list', {
+          headers: { Authorization: `Bearer ${staleToken}` },
+          _retry: true,
+        }),
+      (err) => err?.response?.status === 401
+    );
+    assert.equal(expiredCallbackCount, 0);
+
+    // Secondary hydration request with _suppressSessionExpiredCallback must NOT fire onSessionExpired
+    await assert.rejects(
+      () =>
+        client.get('http://localhost:8080/api/users/2fa/accounts', {
+          headers: { Authorization: `Bearer ${freshToken}` },
+          _suppressSessionExpiredCallback: true,
+        }),
+      (err) => err?.isSessionExpired === true
+    );
+    assert.equal(expiredCallbackCount, 0);
+
+    // Unsuppressed request with active freshToken DOES trigger onSessionExpired once
+    await assert.rejects(
+      () => client.get('http://localhost:8080/api/emails/list', { headers: { Authorization: `Bearer ${freshToken}` } }),
+      (err) => err?.isSessionExpired === true
+    );
+    assert.equal(expiredCallbackCount, 1);
+    assert.equal(expiredTokens[0], freshToken);
+  } finally {
+    eject();
+  }
+});
