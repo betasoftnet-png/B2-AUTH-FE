@@ -237,9 +237,7 @@ function App() {
       registrationMode,
     };
     oauthParamsRef.current = next;
-    if (next.clientId) {
-      saveOAuthParamsToSession(next);
-    }
+    saveOAuthParamsToSession(next);
   }, [oauthParams, clientId, redirectUri, state, registrationMode]);
   const [businessSignupType, setBusinessSignupType] = useState('secondary'); // primary, secondary
   const [primaryBusinessStep, setPrimaryBusinessStep] = useState(0);
@@ -1098,6 +1096,52 @@ function App() {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (LEGAL_ROUTES.has(location.pathname) || location.pathname === '/verification-complete') {
+      return;
+    }
+    const parsed = parseOAuthParams(location.search, location.pathname, null);
+    if (!parsed.clientId) {
+      return;
+    }
+    const current = oauthParamsRef.current || {};
+    if (
+      parsed.clientId === (current.clientId || '') &&
+      parsed.state === (current.state || '') &&
+      parsed.redirectUri === (current.redirectUri || '')
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    saveOAuthParamsToSession(parsed, window.sessionStorage);
+    setOauthParams(parsed);
+    setClientId(parsed.clientId);
+    setRedirectUri(parsed.redirectUri);
+    setState(parsed.state);
+    setOauthClientConfig(null);
+    setRegistrationMode(
+      resolveClientAccountRestriction({
+        clientId: parsed.clientId,
+        urlRegistrationMode: parsed.registrationMode,
+      })
+    );
+    authManager.fetchOAuthClientConfig(parsed.clientId).then((trustedCfg) => {
+      if (cancelled) return;
+      setOauthClientConfig(trustedCfg);
+      setRegistrationMode(
+        resolveClientAccountRestriction({
+          clientConfig: trustedCfg,
+          clientId: parsed.clientId,
+          urlRegistrationMode: parsed.registrationMode,
+        })
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [location.pathname, location.search]);
 
   const resetSignupForm = () => {
     setFormData(prev => ({

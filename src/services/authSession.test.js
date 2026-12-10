@@ -20,6 +20,7 @@ import {
   pruneExpiredSessionsInStorage,
   readStoredAccounts,
   resolveClientAccountRestriction,
+  saveOAuthParamsToSession,
   upsertAccountInStorage,
   validateAuthenticatedIdentity,
 } from './authSession.js';
@@ -1402,4 +1403,50 @@ test('trusted backend client config isolates cliks-app personal accounts from cl
   } finally {
     eject();
   }
+});
+
+test('cliks-app and cliks-business keep isolated OAuth search params and sessionStorage across logout/tabs', () => {
+  const appTabSession = createMemoryStorage();
+  const bizTabSession = createMemoryStorage();
+
+  const cliksAppParams = parseOAuthParams(
+    '?client_id=cliks-app&redirect_uri=https%3A%2F%2Fcliks.beta-softnet.com%2Fauth&state=fresh-app-state-1&prompt=login',
+    '/',
+    appTabSession
+  );
+  const cliksAppSearch = buildOAuthSearchString({
+    ...cliksAppParams,
+    registrationMode: resolveClientAccountRestriction({
+      clientId: cliksAppParams.clientId,
+      urlRegistrationMode: cliksAppParams.registrationMode,
+    }),
+  });
+  const rebuiltApp = new URLSearchParams(cliksAppSearch);
+  assert.equal(rebuiltApp.get('client_id'), 'cliks-app');
+  assert.equal(rebuiltApp.get('redirect_uri'), 'https://cliks.beta-softnet.com/auth');
+  assert.equal(rebuiltApp.get('state'), 'fresh-app-state-1');
+  assert.equal(rebuiltApp.get('mode'), null);
+
+  const cliksBizParams = parseOAuthParams(
+    '?client_id=cliks-business&redirect_uri=https%3A%2F%2Fcliksbusiness.com%2Fauth&state=fresh-biz-state-2&mode=business&prompt=login',
+    '/',
+    bizTabSession
+  );
+  const cliksBizSearch = buildOAuthSearchString({
+    ...cliksBizParams,
+    registrationMode: resolveClientAccountRestriction({
+      clientId: cliksBizParams.clientId,
+      urlRegistrationMode: cliksBizParams.registrationMode,
+    }),
+  });
+  const rebuiltBiz = new URLSearchParams(cliksBizSearch);
+  assert.equal(rebuiltBiz.get('client_id'), 'cliks-business');
+  assert.equal(rebuiltBiz.get('redirect_uri'), 'https://cliksbusiness.com/auth');
+  assert.equal(rebuiltBiz.get('state'), 'fresh-biz-state-2');
+  assert.equal(rebuiltBiz.get('mode'), 'business');
+
+  // Clearing clientId removes sessionStorage OAuth state so stale cliks-business cannot leak on non-OAuth entry
+  saveOAuthParamsToSession({ ...cliksBizParams, clientId: '' }, bizTabSession);
+  assert.equal(bizTabSession.getItem(STORAGE_KEYS.OAUTH_PARAMS), null);
+  assert.equal(JSON.parse(appTabSession.getItem(STORAGE_KEYS.OAUTH_PARAMS)).clientId, 'cliks-app');
 });
