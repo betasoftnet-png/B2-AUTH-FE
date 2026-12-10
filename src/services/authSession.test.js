@@ -1450,3 +1450,68 @@ test('cliks-app and cliks-business keep isolated OAuth search params and session
   assert.equal(bizTabSession.getItem(STORAGE_KEYS.OAUTH_PARAMS), null);
   assert.equal(JSON.parse(appTabSession.getItem(STORAGE_KEYS.OAUTH_PARAMS)).clientId, 'cliks-app');
 });
+
+test('does not blindly retry timed-out /auth/refresh or /users/me calls', async () => {
+  const localStorage = createMemoryStorage();
+  const alice = { userId: 701, email: 'alice@bnxmail.com', username: 'alice', accountType: 'PUBLIC' };
+  const expiredToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 701, expOffsetSec: -60 });
+  const validToken = makeJwt({ sub: 'alice@bnxmail.com', userId: 701, expOffsetSec: 3600 });
+  const validRefresh = makeJwt({ sub: 'alice@bnxmail.com', userId: 701, expOffsetSec: 86400 });
+
+  upsertAccountInStorage(localStorage, { token: expiredToken, refreshToken: validRefresh, userData: alice });
+
+  let refreshAttempts = 0;
+  let meAttempts = 0;
+  const client = axios.create({
+    adapter: async (config) => {
+      if (config.url.endsWith('/auth/refresh')) {
+        refreshAttempts += 1;
+        const err = new Error('timeout of 15000ms exceeded');
+        err.code = 'ECONNABORTED';
+        err.config = config;
+        throw err;
+      }
+      if (config.url.endsWith('/users/me')) {
+        meAttempts += 1;
+        const err = new Error('timeout of 15000ms exceeded');
+        err.code = 'ECONNABORTED';
+        err.config = config;
+        throw err;
+      }
+      throw new Error(`Unexpected URL: ${config.url}`);
+    },
+  });
+
+  const manager = createAuthSessionManager({
+    axiosInstance: client,
+    apiBase: 'http://localhost:8080/api',
+    localStorageObj: localStorage,
+    refreshRetryDelayMs: 0,
+  });
+  const eject = manager.installInterceptors();
+
+  try {
+    await assert.rejects(
+      () =>
+        manager.ensureValidAccessTokenForAccount(
+          { token: expiredToken, refreshToken: validRefresh, userData: alice },
+          { verifyWithBackend: true }
+        ),
+      (err) => err?.code === 'ECONNABORTED' && classifyAuthRequestError(err).kind === 'timeout'
+    );
+    assert.equal(refreshAttempts, 1);
+
+    upsertAccountInStorage(localStorage, { token: validToken, refreshToken: validRefresh, userData: alice });
+    await assert.rejects(
+      () =>
+        manager.ensureValidAccessTokenForAccount(
+          { token: validToken, refreshToken: validRefresh, userData: alice },
+          { verifyWithBackend: true }
+        ),
+      (err) => err?.code === 'ECONNABORTED'
+    );
+    assert.equal(meAttempts, 1);
+  } finally {
+    eject();
+  }
+});

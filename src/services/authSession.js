@@ -830,11 +830,13 @@ export function createAuthSessionManager({
     if (!force && clientConfigInFlight.has(cleanId)) {
       return clientConfigInFlight.get(cleanId);
     }
+    const reqSignal = abortController.signal;
     const reqPromise = (async () => {
       try {
         const res = await axiosInstance.get(`${apiBase}/oauth/client/${encodeURIComponent(cleanId)}`, {
           _skipAuthInterceptor: true,
           timeout: requestTimeoutMs,
+          signal: reqSignal,
         });
         if (res?.data?.success && res?.data?.data) {
           clientConfigCache.set(cleanId, res.data.data);
@@ -871,6 +873,7 @@ export function createAuthSessionManager({
     }
     abortController = new AbortController();
     refreshPromises.clear();
+    clientConfigInFlight.clear();
     oauthAuthorizeInFlight = null;
   };
 
@@ -1041,12 +1044,21 @@ export function createAuthSessionManager({
           }
         );
 
+      const isSafeRefreshRetryError = (err) => {
+        if (!err || isCancelledError(err)) return false;
+        const status = err.response?.status;
+        return (
+          (typeof status === 'number' && status >= 500) ||
+          err.response?.data?.data === 'REFRESH_TEMPORARY_ERROR'
+        );
+      };
+
       try {
         let res;
         try {
           res = await performRefreshCall();
         } catch (firstErr) {
-          if (isCancelledError(firstErr) || epoch !== sessionEpoch || !isTransientNetworkOrServerError(firstErr)) {
+          if (isCancelledError(firstErr) || epoch !== sessionEpoch || !isSafeRefreshRetryError(firstErr)) {
             throw firstErr;
           }
 
@@ -1178,7 +1190,7 @@ export function createAuthSessionManager({
     const isRetryableVerifyFailure = (err) => {
       if (isCancelledError(err)) return false;
       const status = err?.response?.status;
-      return status === 502 || status === 503 || status === 504 || err?.code === 'ECONNABORTED' || err?.code === 'ETIMEDOUT';
+      return status === 502 || status === 503 || status === 504;
     };
 
     try {

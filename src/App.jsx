@@ -2164,27 +2164,31 @@ function App() {
     const selectEpoch = authManager.getSessionEpoch();
 
     try {
-      const activeRestriction = await resolveTrustedClientRestriction(
-        activeClientId,
-        currentOAuth.registrationMode || registrationMode
-      );
-      if (selectEpoch !== authManager.getSessionEpoch()) {
-        return;
-      }
+      const preliminaryRestriction = resolveClientAccountRestriction({
+        clientConfig: oauthClientConfig,
+        clientId: activeClientId,
+        urlRegistrationMode: currentOAuth.registrationMode || registrationMode,
+      });
 
-      if (activeRestriction === 'business' && userData.accountType && userData.accountType !== 'BUSINESS') {
+      if (preliminaryRestriction === 'business' && userData.accountType && userData.accountType !== 'BUSINESS') {
         setError('This application requires a Business account.');
         return;
       }
 
-      if (activeRestriction === 'child' && userData.accountType && userData.accountType !== 'CHILD') {
+      if (preliminaryRestriction === 'child' && userData.accountType && userData.accountType !== 'CHILD') {
         setError('This application is restricted to Child accounts.');
         return;
       }
 
-      const validSession = await authManager.ensureValidAccessTokenForAccount(account, {
-        verifyWithBackend: true,
-      });
+      const [activeRestriction, validSession] = await Promise.all([
+        resolveTrustedClientRestriction(
+          activeClientId,
+          currentOAuth.registrationMode || registrationMode
+        ),
+        authManager.ensureValidAccessTokenForAccount(account, {
+          verifyWithBackend: true,
+        }),
+      ]);
       if (selectEpoch !== authManager.getSessionEpoch()) {
         return;
       }
